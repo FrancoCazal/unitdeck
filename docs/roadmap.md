@@ -1,6 +1,6 @@
 # Roadmap
 
-0.1 is built; the rest is design. [The architecture](architecture.md) and
+0.1 is built; the rest, containers included, is design. [The architecture](architecture.md) and
 [the decisions](decisions/README.md) say what each version builds on. Every version ships with
 tests of its parsers and its state.
 
@@ -36,6 +36,23 @@ closes, and a host that drops and comes back.
   ([0003](decisions/0003-drop-ins-with-a-diff-first.md)).
 - The previous override kept, to undo by hand.
 
+## 0.5: containers, read-only
+
+- Hosts with Docker get a containers view next to the units, switched with `c`
+  ([0008](decisions/0008-containers-through-the-docker-cli.md)).
+- Containers grouped by Compose project: state, image, uptime or exit code, restart count.
+- CPU and memory from `docker stats`, on their own interval.
+- The detail pane from `docker inspect`: health, ports, mounts, restart policy, `OOMKilled`.
+- Logs: the last 200 lines, then following; stderr marked.
+
+## 0.6: container actions
+
+- Start, stop and restart, each confirmed; `protected_containers` by name.
+- Remove a stopped container, with its name typed; volumes and images kept; the Compose warning
+  ([0009](decisions/0009-docker-access-and-removing-containers.md)).
+- `sudo -n docker` when the account is not in the `docker` group, and the setup that explains
+  what either grants.
+
 ## Later
 
 - Timers: next and last run, and running one now.
@@ -43,3 +60,6 @@ closes, and a host that drops and comes back.
 - Unit dependencies, as a tree.
 - An integration test against a container running systemd.
 - Releases with binaries for Windows, macOS and Linux.
+- Compose projects as a whole: restart every service of a project, in one confirmed action.
+- A read-only view of Docker's disk use: images, volumes and build cache (`docker system df`).
+- Podman, through the same parsers where its output matches Docker's.

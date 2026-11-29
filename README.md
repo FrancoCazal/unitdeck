@@ -3,7 +3,9 @@
 A terminal deck for the systemd services of your Linux servers. unitdeck lists the services on
 a host, shows which are running, failed or stopped, and follows their logs. Next it will start,
 stop, restart or reload them, asking first, across every host you give it, and edit a unit the
-way `systemctl edit` does, as a drop-in, with the diff before anything is written.
+way `systemctl edit` does, as a drop-in, with the diff before anything is written. On hosts that
+also run Docker, it will show their containers next to the units, grouped by Compose project,
+with their CPU, memory and logs, and restart, stop or remove them, asking first.
 
 It runs on Windows, macOS or Linux and reaches the servers over SSH, with your own `ssh`
 configuration and keys.
@@ -66,6 +68,8 @@ password prompt first. [Setup](docs/setup.md) has the details.
 | 0.2 | Start, stop, restart, reload, enable and disable, each confirmed |
 | 0.3 | Several hosts on one screen; failed units across all of them |
 | 0.4 | Edit a unit as a drop-in, with the diff before `daemon-reload` |
+| 0.5 | Docker containers, read-only: grouped by Compose project, CPU and memory, logs |
+| 0.6 | Start, stop and restart containers; remove stopped ones, with the name typed |
 
 ## Decisions worth knowing
 
@@ -81,12 +85,17 @@ password prompt first. [Setup](docs/setup.md) has the details.
   ([0006](docs/decisions/0006-privilege-without-stored-passwords.md)).
 - **Failed means failed:** the dozens of units that are only referenced and not installed do not
   bury the one that crashed ([0007](docs/decisions/0007-what-counts-as-failed.md)).
+- **Containers through the `docker` command, over the same SSH,** not the Engine API: nothing
+  to install on the servers or on this machine
+  ([0008](docs/decisions/0008-containers-through-the-docker-cli.md)).
+- **Removing a container takes its name typed,** only once it is stopped, and never takes its
+  volumes or images ([0009](docs/decisions/0009-docker-access-and-removing-containers.md)).
 
 ## Documentation
 
-- [Architecture](docs/architecture.md): the parts, a refresh, an action and a log stream, with
-  diagrams; and how it is tested.
-- [Setup](docs/setup.md): Rust, SSH, the hosts file and the sudo rule.
+- [Architecture](docs/architecture.md): the parts, a refresh, an action, a log stream and
+  containers, with diagrams; and how it is tested.
+- [Setup](docs/setup.md): Rust, SSH, the sudo rule, Docker access and the hosts file.
 - [Decisions](docs/decisions/README.md) and the [roadmap](docs/roadmap.md).
 
 ## License

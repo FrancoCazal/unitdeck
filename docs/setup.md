@@ -1,7 +1,7 @@
 # Setup
 
-From nothing to unitdeck showing a server's units. 0.1 needs steps 1, 2 and 4; the sudo rule is
-for the actions that come with 0.2.
+From nothing to unitdeck showing a server's units. 0.1 needs steps 1, 2 and 5; the sudo rule is
+for the actions that come with 0.2, and Docker access for the containers that come with 0.5.
 
 ## 1. Rust
 
@@ -58,7 +58,35 @@ sudo usermod -aG systemd-journal franco
 To narrow the rule, list the commands it allows, such as
 `/usr/bin/systemctl restart nginx.service`.
 
-## 4. The hosts file
+## 4. Docker on a host (0.5)
+
+unitdeck runs `docker` over the same SSH connection
+([why](decisions/0008-containers-through-the-docker-cli.md)). Check it from a terminal first:
+
+```bash
+ssh staging -- docker ps
+```
+
+If that says `permission denied while trying to connect to the Docker daemon socket`, the
+account cannot reach Docker. There are two ways to allow it, and **both give that account root
+on the host**: whoever can run `docker` can start a container that mounts the whole filesystem
+([0009](decisions/0009-docker-access-and-removing-containers.md)).
+
+- Add the account to the `docker` group, then log in again:
+
+  ```bash
+  sudo usermod -aG docker franco
+  ```
+
+- Or extend the sudo rule from step 3, and leave the group alone:
+
+  ```
+  franco ALL=(root) NOPASSWD: /usr/bin/systemctl, /usr/bin/journalctl, /usr/bin/docker
+  ```
+
+Rootless Docker, where the daemon runs as the account itself, needs neither.
+
+## 5. The hosts file
 
 `%APPDATA%\unitdeck\config\hosts.toml` on Windows, `~/.config/unitdeck/hosts.toml` on Linux,
 `~/Library/Application Support/unitdeck/hosts.toml` on macOS. `unitdeck --print-config-path`
@@ -82,6 +110,9 @@ read_only = true
 | `protected` | the four above | Units whose stop, restart, disable and edits need their name typed |
 | `host.name` | | An alias from `~/.ssh/config`, `user@address`, or `local` |
 | `host.read_only` | `false` | Show the host, offer no action on it |
+| `host.docker` | `auto` | `auto` checks once for Docker; `on` or `off` decide it (0.5) |
+| `stats_seconds` | `10` | How often CPU and memory of containers are read, while that view is open (0.5) |
+| `protected_containers` | none | Containers whose stop and restart need their name typed (0.6) |
 
 0.1 shows one host: the first in the file, or the one named with `--host`. `local` runs the
 commands on this machine, so it works when unitdeck itself runs on Linux. Unknown settings are
@@ -105,6 +136,8 @@ an error, so a typo does not go unnoticed.
 | `e` `d` | Enable, disable (0.2) |
 | `←` `→` | Previous or next host (0.3) |
 | `E` | Edit as a drop-in (0.4) |
+| `c` | Units or containers, on a host with Docker (0.5) |
+| `x` | Remove a stopped container, with its name typed (0.6) |
 
 ## When something goes wrong
 
@@ -118,3 +151,5 @@ an error, so a typo does not go unnoticed.
 | `sudo: a password is required` on an action | No sudo rule for the account on that host | Step 3 |
 | The units list is empty and logs say `No journal files were found` | The account cannot read the journal | Add it to `systemd-journal`, or use the sudo rule |
 | Every refresh is slow on Windows | Each command opens a new SSH connection there | Raise `refresh_seconds` |
+| No containers view on a host that runs Docker | `docker = "auto"` found no `docker` the account can run | `ssh <host> -- docker ps`, then step 4 |
+| `x` is not offered on a container | It is running, or the host is `read_only` | Stop it first, or remove it from a terminal |

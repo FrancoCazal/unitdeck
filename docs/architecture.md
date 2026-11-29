@@ -3,8 +3,8 @@
 unitdeck is one Rust binary: a terminal interface on one side, a transport per host on the
 other, and channels between them. The interface never waits on a host; hosts never draw.
 
-> 0.1 is built as described here; the parts for 0.2 to 0.4 (actions, several hosts, editing)
-> are still design, and their names may change when the code is written.
+> 0.1 is built as described here; the parts for 0.2 to 0.6 (actions, several hosts, editing,
+> containers) are still design, and their names may change when the code is written.
 
 ## Components
 
@@ -14,11 +14,11 @@ flowchart LR
     ui["Interface<br/>ratatui · crossterm"]
     state["App state<br/>hosts · units · selection"]
     workers["Host workers<br/>one per host"]
-    parse["Parsers<br/>systemctl · journalctl"]
+    parse["Parsers<br/>systemctl · journalctl · docker"]
     transport["Transport<br/>ssh · local · fake"]
   end
 
-  h1["web-1<br/>systemd"]
+  h1["web-1<br/>systemd · Docker"]
   h2["db-1<br/>systemd"]
   here["This machine<br/>when it runs Linux"]
 
@@ -39,8 +39,8 @@ flowchart LR
 | App state | Everything on screen, changed only by keys and by events from the workers |
 | Host workers | One task per host: refreshes its units, runs actions, streams logs; reports back as events |
 | Transport | Runs a command on a host and returns its output or its lines: SSH, local, or a fake in tests |
-| Parsers | Pure functions from `systemctl` and `journalctl` output to units, properties and log lines |
-| Config | Hosts, refresh interval, the units that ask twice, read-only mode |
+| Parsers | Pure functions from `systemctl`, `journalctl` and `docker` output to units, containers, stats, properties and log lines |
+| Config | Hosts, refresh intervals, the units and containers that ask twice, read-only mode, Docker per host |
 
 ## The event loop
 
@@ -138,6 +138,90 @@ flowchart LR
 
 The vendor's unit file is never touched ([0003](decisions/0003-drop-ins-with-a-diff-first.md)).
 
+## Containers (0.5 and 0.6)
+
+A host that runs Docker gets a second view next to its units: its containers, grouped by
+Compose project. `c` switches between the two; `Tab` still moves between panes. Everything
+above holds for containers too: the same transport, the same worker per host, the same dialogs
+([0008](decisions/0008-containers-through-the-docker-cli.md)).
+
+```
+ unitdeck ── hosts: staging ● web-1 ●            [ units | containers ]     ? help  q quit
+┌ staging · containers ─────────────────────────────────────────────────────────────────┐
+│ focalpoint-backend                                                                     │
+│   ● api        focalpoint/api:1.8.2     Up 3 days        41.2%   612MiB / 2GiB  ↻ 0    │
+│   ● worker     focalpoint/api:1.8.2     Up 3 days         3.1%   288MiB / 1GiB  ↻ 2    │
+│   ✕ migrate    focalpoint/api:1.8.2     Exited (1) 2h     -        -                   │
+│   ● postgres   postgres:16              Up 3 days         1.4%   180MiB          ↻ 0  ⚿ │
+│ (no project)                                                                           │
+│   ● redis      redis:7                  Up 9 days         0.3%    12MiB          ↻ 0   │
+└────────────────────────────────────────────────────────────────────────────────────────┘
+ s start  t stop  r restart  x remove  l logs  c units
+```
+
+### A refresh
+
+```mermaid
+sequenceDiagram
+  participant W as Worker for staging
+  participant T as SSH transport
+  participant H as staging
+
+  W->>T: docker ps --all --no-trunc --format '{{json .}}'
+  T->>H: ssh staging -- docker ps ...
+  H-->>T: one JSON object per container
+  T-->>W: stdout
+  W->>W: parse; group by com.docker.compose.project
+  W-->>W: event ContainersRefreshed, to the app state
+  Note over W,H: every stats_seconds, on its own
+  W->>T: docker stats --no-stream --format '{{json .}}'
+  T->>H: ssh staging -- docker stats ...
+  H-->>W: CPU %, memory used / limit, per container
+  W-->>W: event StatsRefreshed
+```
+
+- Whether a host has Docker is checked once, with `docker version --format '{{json .}}'`, when
+  its `docker` setting is `auto`.
+- `docker ps` runs on the same interval as the units; `docker stats` samples for about a second,
+  so it runs every `stats_seconds` (10 by default) and only while the containers view is open.
+- Columns: state (running, exited with its code, restarting, paused), image, uptime or time since
+  exit, CPU, memory used and its limit, and the restart count from `docker inspect`, which flags a
+  container that keeps crashing.
+- The detail pane is `docker inspect <id>`, trimmed to what helps: image and its digest, created
+  and started, restart policy, health check status, ports, mounts, the last exit code and whether
+  it was killed for running out of memory (`OOMKilled`).
+
+### Logs
+
+`l` on a container runs `docker logs --tail 200 --follow --timestamps <id>` as a long-lived
+process, like `journalctl -f` for units. Lines the container wrote to stderr are marked, and the
+pane has the same 5,000-line limit and `/` search.
+
+### Actions
+
+```mermaid
+flowchart LR
+  key["s · t · r · x<br/>on a container"] --> ro{"host read_only?"}
+  ro -->|"yes"| none["not offered"]
+  ro -->|"no"| kind{"which action"}
+  kind -->|"start · stop · restart"| prot{"in protected_containers?"}
+  prot -->|"no"| yn["dialog: y to confirm"]
+  prot -->|"yes"| typed["dialog: type the name"]
+  kind -->|"remove"| running{"running?"}
+  running -->|"yes"| stopfirst["stop it first<br/>as its own action"]
+  running -->|"no"| rmdialog["dialog: type the name<br/>+ Compose warning"]
+  yn --> run["docker start · stop · restart id"]
+  typed --> run
+  rmdialog --> rm["docker rm id<br/>never -f, never -v"]
+  run --> after["docker inspect: new state<br/>history file"]
+  rm --> after
+```
+
+- Removal only for stopped containers, with the name typed, and it keeps volumes and images; for
+  a Compose container the dialog says that `docker compose up` will create it again
+  ([0009](decisions/0009-docker-access-and-removing-containers.md)).
+- Commands run as the account when it can reach Docker, and with `sudo -n docker` otherwise.
+
 ## The transport
 
 ```rust
@@ -171,9 +255,12 @@ picks the host (0.1 shows one: the first, by default).
 ```toml
 refresh_seconds = 5
 protected = ["sshd.service", "ssh.service", "systemd-networkd.service", "NetworkManager.service"]
+stats_seconds = 10       # docker stats, while the containers view is open (0.5)
+protected_containers = ["postgres"]   # stop and restart need the name typed (0.6)
 
 [[host]]
 name = "web-1"          # an alias from ~/.ssh/config, or user@address
+docker = "auto"         # "auto" (check once), "on" or "off" (0.5)
 [[host]]
 name = "db-1"
 read_only = true        # actions are not offered
@@ -189,10 +276,14 @@ name = "local"          # this machine, when it runs Linux
 - **The state**, by feeding it keys and events and checking what it would draw, with ratatui's
   `TestBackend`.
 - **Workers**, against the fake transport: a host that times out, a `sudo` that needs a
-  password, a unit that fails to restart.
+  password, a unit that fails to restart; from 0.5, a host without Docker and a container that
+  will not stop.
+- **Docker parsers (0.5)**, against `docker ps`, `docker stats` and `docker inspect` output
+  recorded from a real Docker, with Compose and plain containers.
 - By hand, before a release: unitdeck over real SSH to a systemd booted in its own PID and
   mount namespace, with a unit that fails and one that runs.
-- Later, an automated integration test against a container running systemd.
+- Later, an automated integration test against a container running systemd, and one against a
+  host with Docker and a small Compose project.
 
 ## Crates
 

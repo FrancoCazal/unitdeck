@@ -13,3 +13,5 @@ it ships; 0.1 accepted 0001, 0002, 0005 and 0007.
 | [0005](0005-ratatui-and-one-event-loop.md) | ratatui, and one event loop fed by channels |
 | [0006](0006-privilege-without-stored-passwords.md) | Privilege without stored passwords |
 | [0007](0007-what-counts-as-failed.md) | What counts as failed: not the units that are only referenced |
+| [0008](0008-containers-through-the-docker-cli.md) | Containers through the docker CLI, over the same SSH |
+| [0009](0009-docker-access-and-removing-containers.md) | Docker access, and removing a container |
