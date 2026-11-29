@@ -1,0 +1,10 @@
+[package]
+name = "unitdeck"
+version = "0.0.1"
+edition = "2024"
+description = "A terminal deck for the systemd services of your Linux servers, over SSH"
+license = "MIT"
+repository = "https://github.com/FrancoCazal/unitdeck"
+publish = false
+
+[dependencies]

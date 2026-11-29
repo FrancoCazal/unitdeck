@@ -1,0 +1,14 @@
+# Decisions
+
+One note per design decision: the context, what was decided, the alternatives and what it
+costs. Each starts with a one-line summary. All are proposed until the code that follows them
+ships.
+
+| Note | Decision |
+|---|---|
+| [0001](0001-the-systems-openssh.md) | The system's OpenSSH, not an SSH library |
+| [0002](0002-systemctl-and-journalctl-not-dbus.md) | systemctl and journalctl, not D-Bus |
+| [0003](0003-drop-ins-with-a-diff-first.md) | Changes as drop-ins, with a diff first |
+| [0004](0004-every-change-asks-first.md) | Every change asks first; the units that keep you connected ask twice |
+| [0005](0005-ratatui-and-one-event-loop.md) | ratatui, and one event loop fed by channels |
+| [0006](0006-privilege-without-stored-passwords.md) | Privilege without stored passwords |
