@@ -3,7 +3,7 @@
 > **TL;DR:** unitdeck talks to systemd through `systemctl` and `journalctl`, using their JSON
 > output, not through systemd's D-Bus API.
 
-Proposed · November 2026
+Accepted · November 2026, with 0.1
 
 ## Context
 
@@ -19,7 +19,8 @@ recent versions print JSON.
 - Details: `systemctl show <unit> -p <properties>`, `key=value` lines that every version prints.
 - Logs: `journalctl -u <unit> -o json`, one JSON object per line.
 - A `systemctl` without JSON output falls back to `--plain --no-legend`, parsed by column, with
-  tests on recorded output.
+  tests on recorded output. Such a `systemctl` still exits 0 for `--output=json`, printing its
+  table: that is the signal to fall back, remembered for the host.
 
 ## Alternatives considered
 
@@ -32,5 +33,6 @@ recent versions print JSON.
 
 - Polling every few seconds instead of signals: a unit that flaps between two refreshes can be
   missed. Its journal still shows it.
-- The parsers carry the risk: their tests run on outputs recorded from several distributions.
+- The parsers carry the risk: their tests run on outputs recorded from a real systemd (255, on
+  Ubuntu 24.04, for 0.1), the plain text included; more distributions as they are recorded.
 - Nothing to install on the servers.

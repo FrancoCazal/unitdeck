@@ -3,8 +3,8 @@
 unitdeck is one Rust binary: a terminal interface on one side, a transport per host on the
 other, and channels between them. The interface never waits on a host; hosts never draw.
 
-> This is the design for 0.1 to 0.4. Names of modules and types may change when the code is
-> written; the shape should not.
+> 0.1 is built as described here; the parts for 0.2 to 0.4 (actions, several hosts, editing)
+> are still design, and their names may change when the code is written.
 
 ## Components
 
@@ -80,7 +80,10 @@ sequenceDiagram
 - Refresh every 5 seconds by default, and right after an action on that host.
 - A host that does not answer keeps its last units, greyed, with the error and its time.
 - Systems whose `systemctl` has no JSON output fall back to `--plain --no-legend`, parsed by
-  column.
+  column. When some unit has a job queued, that output grows a `JOB` column, blank on every
+  other row; the parser tells it from the description by where each column starts.
+- Failed units sort first: `failed`, or a unit file systemd could not load. Units that are only
+  referenced (`not-found`) are inactive ([0007](decisions/0007-what-counts-as-failed.md)).
 
 ## An action
 
@@ -118,7 +121,8 @@ sequenceDiagram
   sends each line as an event; closing the pane kills the process.
 - JSON gives the priority, so errors and warnings are colored; `MESSAGE` fields sent as byte
   arrays are decoded.
-- The pane keeps at most 5,000 lines; `/` searches them.
+- The pane keeps at most 5,000 lines. Times are UTC, and the title says so.
+- Closing the pane ends `ssh`, and with the connection the remote `journalctl`.
 
 ## Editing a unit (0.4)
 
@@ -137,15 +141,20 @@ The vendor's unit file is never touched ([0003](decisions/0003-drop-ins-with-a-d
 ## The transport
 
 ```rust
-// The shape, not the final code.
-trait Transport {
-    async fn run(&self, cmd: &Command) -> Result<Output>;
-    fn stream(&self, cmd: &Command) -> Result<LineStream>; // for journalctl -f
+enum Transport {
+    Ssh { host: String },
+    Local,
+    Fake(Arc<Fake>), // tests only
+}
+
+impl Transport {
+    async fn run(&self, args: &[&str]) -> Result<Output>;   // 20 s timeout
+    fn stream(&self, args: &[&str]) -> Result<Stream>;      // journalctl -f, ends when dropped
 }
 ```
 
-- **SSH**: `ssh -o BatchMode=yes <host> -- <command>`, with arguments quoted for the remote
-  shell. `BatchMode` makes a host that would ask for a password fail at once, instead of
+- **SSH**: `ssh -o BatchMode=yes -o ConnectTimeout=10 -- <host> <command>`, with each argument
+  quoted for the remote shell and `--` so a host name is never read as an option. `BatchMode` makes a host that would ask for a password fail at once, instead of
   stealing the terminal. On Linux and macOS, a `ControlMaster` socket per host reuses one
   connection; Windows' OpenSSH does not support it, so each command opens its own
   ([0001](decisions/0001-the-systems-openssh.md)).
@@ -155,7 +164,9 @@ trait Transport {
 ## Configuration
 
 `hosts.toml` in the platform's config folder (`directories`): on Windows
-`%APPDATA%\unitdeck\hosts.toml`, on Linux `~/.config/unitdeck/hosts.toml`.
+`%APPDATA%\unitdeck\config\hosts.toml`, on Linux `~/.config/unitdeck/hosts.toml`.
+`unitdeck --print-config-path` prints it; `--config PATH` reads another file, and `--host NAME`
+picks the host (0.1 shows one: the first, by default).
 
 ```toml
 refresh_seconds = 5
@@ -172,16 +183,21 @@ name = "local"          # this machine, when it runs Linux
 
 ## Testing
 
-- **Parsers**, against outputs recorded from real hosts (Ubuntu 22.04 and 24.04, Debian 12),
-  including the plain-text fallback.
+- **Parsers**, against outputs recorded from a real systemd (255, Ubuntu 24.04) in
+  `tests/fixtures`, including the plain-text fallback and its `JOB` column, and a journal line
+  whose `MESSAGE` is bytes. Ubuntu 22.04 and Debian 12 come as they are recorded.
 - **The state**, by feeding it keys and events and checking what it would draw, with ratatui's
   `TestBackend`.
 - **Workers**, against the fake transport: a host that times out, a `sudo` that needs a
   password, a unit that fails to restart.
-- Later, an integration test against a container running systemd.
+- By hand, before a release: unitdeck over real SSH to a systemd booted in its own PID and
+  mount namespace, with a unit that fails and one that runs.
+- Later, an automated integration test against a container running systemd.
 
 ## Crates
 
-`ratatui` and `crossterm` for the interface, `tokio` for processes and channels, `serde` and
-`serde_json` for the JSON output, `toml` for the configuration, `directories` for its path, and
-`similar` for diffs. No SSH library ([0001](decisions/0001-the-systems-openssh.md)).
+`ratatui` and `crossterm` for the interface (with `futures-util` for its event stream), `tokio`
+for processes, channels and timers, `serde` and `serde_json` for the JSON output, `toml` for the
+configuration, `directories` for its path, and `anyhow` for errors; `similar` for diffs comes
+with 0.4. No SSH library and no date library: journal times are converted by hand
+([0001](decisions/0001-the-systems-openssh.md)).

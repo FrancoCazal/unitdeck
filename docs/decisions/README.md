@@ -1,8 +1,8 @@
 # Decisions
 
 One note per design decision: the context, what was decided, the alternatives and what it
-costs. Each starts with a one-line summary. All are proposed until the code that follows them
-ships.
+costs. Each starts with a one-line summary. A decision is proposed until the code that follows
+it ships; 0.1 accepted 0001, 0002, 0005 and 0007.
 
 | Note | Decision |
 |---|---|
@@ -12,3 +12,4 @@ ships.
 | [0004](0004-every-change-asks-first.md) | Every change asks first; the units that keep you connected ask twice |
 | [0005](0005-ratatui-and-one-event-loop.md) | ratatui, and one event loop fed by channels |
 | [0006](0006-privilege-without-stored-passwords.md) | Privilege without stored passwords |
+| [0007](0007-what-counts-as-failed.md) | What counts as failed: not the units that are only referenced |

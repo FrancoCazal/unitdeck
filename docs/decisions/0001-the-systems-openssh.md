@@ -3,7 +3,7 @@
 > **TL;DR:** unitdeck runs the `ssh` already on the machine for every command, so a host that
 > works in a terminal works in unitdeck: same config, keys, agent and jump hosts.
 
-Proposed · November 2026
+Accepted · November 2026, with 0.1
 
 ## Context
 

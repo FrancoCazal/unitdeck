@@ -1,0 +1,16 @@
+MainPID=0
+Result=exit-code
+NRestarts=0
+ExecMainPID=368
+ExecMainStatus=3
+MemoryCurrent=[not set]
+TasksCurrent=[not set]
+Id=unitdeck-fail.service
+Description=unitdeck test: a service that fails
+LoadState=loaded
+ActiveState=failed
+SubState=failed
+FragmentPath=/etc/systemd/system/unitdeck-fail.service
+UnitFileState=static
+ActiveEnterTimestamp=Sun 2026-11-29 03:14:02 -03
+InactiveEnterTimestamp=Sun 2026-11-29 03:14:02 -03

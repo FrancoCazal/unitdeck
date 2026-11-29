@@ -4,7 +4,7 @@
 > and a tick, updates the state, and draws; hosts run in their own tasks and never touch the
 > screen.
 
-Proposed · November 2026
+Accepted · November 2026, with 0.1
 
 ## Context
 

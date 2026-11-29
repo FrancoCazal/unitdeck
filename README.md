@@ -1,15 +1,15 @@
 # unitdeck
 
-A terminal deck for the systemd services of your Linux servers. unitdeck lists every service on
-every host you give it, shows which are running, failed or stopped, follows their logs, and
-starts, stops, restarts or reloads them, asking first. It edits a unit the way `systemctl edit`
-does, as a drop-in, and shows the diff before anything is written.
+A terminal deck for the systemd services of your Linux servers. unitdeck lists the services on
+a host, shows which are running, failed or stopped, and follows their logs. Next it will start,
+stop, restart or reload them, asking first, across every host you give it, and edit a unit the
+way `systemctl edit` does, as a drop-in, with the diff before anything is written.
 
 It runs on Windows, macOS or Linux and reaches the servers over SSH, with your own `ssh`
 configuration and keys.
 
-> **Status: design.** What unitdeck will do, and how, is written down in [docs](docs/); the
-> code starts with 0.1, a read-only view of one host. See the [roadmap](docs/roadmap.md).
+> **Status: 0.1, one host, read-only.** Units with their state, failed first; the details of the
+> selected one; its journal, following. Actions come with 0.2. See the [roadmap](docs/roadmap.md).
 
 ## Why
 
@@ -18,21 +18,45 @@ means five SSH sessions and the same commands typed again. unitdeck keeps every 
 screen, failed units first, with the logs one key away, and without giving up what makes SSH
 safe: your keys, your agent, your `~/.ssh/config`.
 
-## What it will look like
+## What it looks like
+
+0.1 over SSH, against a test host running systemd 255 with one service that fails:
 
 ```
- unitdeck ── hosts: web-1 ● web-2 ● db-1 ✕                         ? help  q quit
-┌ db-1 ─────────────────────────────────────────────────────────────────────────────┐
-│ ✕ postgresql@16-main.service   failed    exited     enabled   PostgreSQL Cluster   │
-│ ● backup.timer                 active    waiting    enabled   Nightly backup        │
-│ ● nginx.service                active    running    enabled   A high performance…   │
-│ ○ certbot.service              inactive  dead       static    Certbot               │
-└───────────────────────────────────────────────────────────────────────────────────┘
-┌ journal · postgresql@16-main.service ─────────────────────────────── following ─┐
-│ 03:12:44 FATAL:  could not open file "pg_wal/000000010000000A": No space left   │
-└──────────────────────────────────────────────────────────────────────────────────┘
- r restart  s stop  l logs  e edit  / filter  f failed only
+ unitdeck  deck-test  ● online  ·  updated just now  ·  205 units  ·  1 failed
+┌ units ───────────────────────────────────────────────────────────────────── 205 ┐┌ unitdeck-fail.service ────────────────┐
+│  UNIT                             ACTIVE       SUB        ENABLED   DESCRIPTION ││description     unitdeck test: a       │
+│✕ unitdeck-fail.service            failed       failed     static    unitdeck tes││                service that fails     │
+│◐ dev-vda.device                   activating   tentative            /dev/vda    ││load            loaded                 │
+│◐ dev-vdb.device                   activating   tentative            /dev/vdb    ││active          failed                 │
+│◐ dev-vdc.device                   activating   tentative            /dev/vdc    ││sub             failed                 │
+│◐ dev-vdd.device                   activating   tentative            /dev/vdd    ││enabled         static                 │
+│◐ dev-vde.device                   activating   tentative            /dev/vde    ││result          exit-code              │
+│◐ dev-vdf.device                   activating   tentative            /dev/vdf    ││exit status     3                      │
+│● -.mount                          active       mounted              Root Mount  ││restarts        0                      │
+└─────────────────────────────────────────────────────────────────────────────────┘└───────────────────────────────────────┘
+┌ logs · unitdeck-fail.service · UTC ─────────────────────────────────────────────────────────────────────────── following ┐
+│11-29 06:14:02 systemd: Started unitdeck-fail.service - unitdeck test: a service that fails.                              │
+│11-29 06:14:02 systemd: unitdeck-fail.service: Main process exited, code=exited, status=3/NOTIMPLEMENTED                  │
+│11-29 06:14:02 sh: starting the broken thing                                                                              │
+│11-29 06:14:02 sh: could not open /var/lib/broken: No such file or directory                                              │
+│11-29 06:14:02 systemd: unitdeck-fail.service: Failed with result 'exit-code'.                                            │
+└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+ / filter   f failed   l logs   Tab focus   F5 refresh   ? help   q quit
 ```
+
+## Try it
+
+```bash
+cargo install --git https://github.com/FrancoCazal/unitdeck
+unitdeck --print-config-path      # where the hosts file goes
+unitdeck                          # the first host in the file
+unitdeck --host db-1              # another one
+```
+
+The hosts file needs one line per host: an alias from your `~/.ssh/config`, `user@address`, or
+`local` for this machine. Each host has to answer `ssh <host> -- systemctl --version` without a
+password prompt first. [Setup](docs/setup.md) has the details.
 
 ## Plan
 
@@ -55,11 +79,13 @@ safe: your keys, your agent, your `~/.ssh/config`.
   over SSH takes deliberate work ([0004](docs/decisions/0004-every-change-asks-first.md)).
 - **No stored passwords:** `sudo -n` with a rule limited to `systemctl` and `journalctl`
   ([0006](docs/decisions/0006-privilege-without-stored-passwords.md)).
+- **Failed means failed:** the dozens of units that are only referenced and not installed do not
+  bury the one that crashed ([0007](docs/decisions/0007-what-counts-as-failed.md)).
 
 ## Documentation
 
 - [Architecture](docs/architecture.md): the parts, a refresh, an action and a log stream, with
-  diagrams.
+  diagrams; and how it is tested.
 - [Setup](docs/setup.md): Rust, SSH, the hosts file and the sudo rule.
 - [Decisions](docs/decisions/README.md) and the [roadmap](docs/roadmap.md).
 

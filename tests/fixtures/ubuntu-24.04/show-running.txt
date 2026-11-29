@@ -1,0 +1,16 @@
+MainPID=364
+Result=success
+NRestarts=0
+ExecMainPID=364
+ExecMainStatus=0
+MemoryCurrent=954368
+TasksCurrent=2
+Id=unitdeck-sleep.service
+Description=unitdeck test: a service that runs
+LoadState=loaded
+ActiveState=active
+SubState=running
+FragmentPath=/etc/systemd/system/unitdeck-sleep.service
+UnitFileState=enabled
+ActiveEnterTimestamp=Sun 2026-11-29 03:14:02 -03
+InactiveEnterTimestamp=

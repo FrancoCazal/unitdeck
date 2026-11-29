@@ -1,7 +1,7 @@
 # Setup
 
-From nothing to unitdeck showing a server's units. Until 0.1 ships, this is the setup the code
-will expect.
+From nothing to unitdeck showing a server's units. 0.1 needs steps 1, 2 and 4; the sudo rule is
+for the actions that come with 0.2.
 
 ## 1. Rust
 
@@ -9,10 +9,11 @@ Install Rust with [rustup](https://rustup.rs). On Windows, rustup asks for the V
 C++ Build Tools ("Desktop development with C++"); install them when it does.
 
 ```bash
-rustc --version     # 1.85 or later: the crate uses the 2024 edition
-git clone https://github.com/FrancoCazal/unitdeck && cd unitdeck
-cargo run
+rustc --version     # 1.88 or later: the crate uses the 2024 edition
+cargo install --git https://github.com/FrancoCazal/unitdeck
 ```
+
+Or from a clone: `cargo run -- --host web-1`, and `cargo test` for the tests.
 
 ## 2. SSH to each host
 
@@ -59,8 +60,9 @@ To narrow the rule, list the commands it allows, such as
 
 ## 4. The hosts file
 
-`%APPDATA%\unitdeck\hosts.toml` on Windows, `~/.config/unitdeck/hosts.toml` on Linux,
-`~/Library/Application Support/unitdeck/hosts.toml` on macOS:
+`%APPDATA%\unitdeck\config\hosts.toml` on Windows, `~/.config/unitdeck/hosts.toml` on Linux,
+`~/Library/Application Support/unitdeck/hosts.toml` on macOS. `unitdeck --print-config-path`
+prints it, and `--config PATH` reads another file:
 
 ```toml
 refresh_seconds = 5
@@ -81,25 +83,36 @@ read_only = true
 | `host.name` | | An alias from `~/.ssh/config`, `user@address`, or `local` |
 | `host.read_only` | `false` | Show the host, offer no action on it |
 
+0.1 shows one host: the first in the file, or the one named with `--host`. `local` runs the
+commands on this machine, so it works when unitdeck itself runs on Linux. Unknown settings are
+an error, so a typo does not go unnoticed.
+
 ## Keys
 
 | Key | Does |
 |---|---|
-| `←` `→` | Previous or next host |
-| `↑` `↓` | Move through units |
-| `/` | Filter by name |
+| `↑` `↓` or `j` `k` | Move through units, or scroll the journal |
+| `PgUp` `PgDn`, `Home` `End` | A page; first and last. `End` in the journal follows it again |
+| `/` | Filter by name; `Enter` keeps it, `Esc` clears it |
 | `f` | Failed units only |
-| `l` | Logs of the unit, following |
-| `s` `t` `r` `R` | Start, stop, restart, reload |
-| `e` `d` | Enable, disable |
-| `E` | Edit as a drop-in (0.4) |
+| `l` or `Enter` | Open or close the selected unit's journal |
+| `Tab` | Move between the units and the journal |
+| `Esc` | Close the journal, or clear the filter |
+| `F5` | Refresh now |
 | `?` | Help |
-| `q` | Quit |
+| `q` or `Ctrl-C` | Quit |
+| `s` `t` `r` `R` | Start, stop, restart, reload (0.2) |
+| `e` `d` | Enable, disable (0.2) |
+| `←` `→` | Previous or next host (0.3) |
+| `E` | Edit as a drop-in (0.4) |
 
 ## When something goes wrong
 
 | What you see | Why | What to do |
 |---|---|---|
+| `no hosts file at ...` when it starts | The hosts file does not exist yet | Create it at that path; the message has an example |
+| `offline: could not start ssh` | OpenSSH is not installed or not on the `PATH` | Install the OpenSSH client; on Windows, the optional feature "OpenSSH Client" |
+| `offline: ... Connection refused` or `timed out` | The host is down, or the port or address is wrong | `ssh <host>` from a terminal; the list stays, greyed, and comes back on its own |
 | `Permission denied (publickey)` for a host | The key is not on the host, or not in your agent | `ssh <host>` from a terminal until it works without a password |
 | A host stays grey with `Host key verification failed` | The host is new or its key changed | Connect once from a terminal and check the fingerprint |
 | `sudo: a password is required` on an action | No sudo rule for the account on that host | Step 3 |
