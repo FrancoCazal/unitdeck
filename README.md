@@ -1,3 +1,5 @@
+![unitdeck](docs/brand/banner-1280x320.png)
+
 # unitdeck
 
 A terminal deck for the systemd services of your Linux servers. unitdeck lists the services on
