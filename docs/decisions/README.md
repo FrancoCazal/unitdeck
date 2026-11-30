@@ -2,7 +2,7 @@
 
 One note per design decision: the context, what was decided, the alternatives and what it
 costs. Each starts with a one-line summary. A decision is proposed until the code that follows
-it ships; 0.1 accepted 0001, 0002, 0005 and 0007.
+it ships; 0.1 accepted 0001, 0002, 0005 and 0007, and 0.2 accepted 0004, 0006 and 0010.
 
 | Note | Decision |
 |---|---|
@@ -15,3 +15,4 @@ it ships; 0.1 accepted 0001, 0002, 0005 and 0007.
 | [0007](0007-what-counts-as-failed.md) | What counts as failed: not the units that are only referenced |
 | [0008](0008-containers-through-the-docker-cli.md) | Containers through the docker CLI, over the same SSH |
 | [0009](0009-docker-access-and-removing-containers.md) | Docker access, and removing a container |
+| [0010](0010-the-history-of-actions.md) | The history of actions, in a local text file |
