@@ -240,6 +240,11 @@ fn draw_units(frame: &mut Frame, app: &mut App, area: Rect) {
     let selected = app.selected_index();
     drop(visible);
     app.table.select(selected);
+    // The table keeps its scroll offset from a longer list. After a filter, or
+    // a refresh with fewer units, rows before it would stay hidden with room
+    // to show them, so the offset is never more than the rows that do not fit.
+    let hidden = rows.len().saturating_sub(app.unit_page);
+    *app.table.offset_mut() = app.table.offset().min(hidden);
     let table = Table::new(rows, widths)
         .header(header)
         .block(block)
@@ -695,6 +700,26 @@ mod tests {
         app.help = true;
         let text = screen(&mut app, 120, 24).join("\n");
         assert!(text.contains("web-1 is read-only: no actions"), "{text}");
+    }
+
+    #[test]
+    fn a_shorter_list_after_a_filter_shows_from_its_first_row() {
+        use crossterm::event::{KeyCode, KeyEvent};
+        let mut app = loaded();
+        app.on_key(KeyEvent::from(KeyCode::End));
+        screen(&mut app, 100, 12);
+        for key in [KeyCode::Char('/'), KeyCode::Char('g'), KeyCode::Char('e')]
+            .into_iter()
+            .chain("tty".chars().map(KeyCode::Char))
+            .chain([KeyCode::Enter])
+        {
+            app.on_key(KeyEvent::from(key));
+        }
+        let lines = screen(&mut app, 100, 12);
+        assert!(lines[1].contains("7 of 197"), "{}", lines[1]);
+        // Seven rows fit: every match shows, the selected one last.
+        assert!(lines[3].contains("● getty@tty1.service"), "{lines:#?}");
+        assert!(lines[9].contains("○ serial-getty@ttyS0"), "{lines:#?}");
     }
 
     #[test]
