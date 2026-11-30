@@ -35,8 +35,11 @@ pub const DETAIL_PROPERTIES: &[&str] = &[
 /// How many journal lines to show before following.
 pub const JOURNAL_BACKLOG: usize = 200;
 
+/// The unit's name goes after `--`: `-.mount`, the root file system, would
+/// otherwise be read as options.
 pub fn show_args(unit: &str) -> Vec<String> {
-    vec!["systemctl".into(), "show".into(), unit.into(), "--no-pager".into(), "-p".into(), DETAIL_PROPERTIES.join(",")]
+    let props = DETAIL_PROPERTIES.join(",");
+    ["systemctl", "show", "--no-pager", "-p", &props, "--", unit].map(String::from).to_vec()
 }
 
 pub fn journal_args(unit: &str) -> Vec<String> {
@@ -444,8 +447,9 @@ c.service  loaded active   exited        start of something
 
     #[test]
     fn commands_ask_for_what_the_panes_show() {
-        assert_eq!(show_args("a.service")[2], "a.service");
-        assert!(show_args("a.service")[5].starts_with("Id,Description,"));
+        let show = show_args("-.mount");
+        assert!(show[4].starts_with("Id,Description,"));
+        assert_eq!(show[5..], ["--", "-.mount"], "a name that starts with '-' is not an option");
         assert_eq!(journal_args("a.service").join(" "), "journalctl -u a.service -n 200 -f -o json --no-pager");
     }
 }
