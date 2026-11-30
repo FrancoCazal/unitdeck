@@ -5,11 +5,14 @@
 
 mod app;
 mod config;
+mod history;
+mod sudo;
 mod systemd;
 mod transport;
 mod ui;
 mod worker;
 
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
@@ -52,6 +55,11 @@ async fn start() -> Result<()> {
             println!("{}", path.display());
             return Ok(());
         }
+        Cli::PrintHistoryPath => {
+            let path = history::default_path().context("no home folder to keep the history in")?;
+            println!("{}", path.display());
+            return Ok(());
+        }
         Cli::Run { config, host } => (config, host),
     };
     let path = match path {
@@ -59,15 +67,18 @@ async fn start() -> Result<()> {
         None => config::default_path().context("no home folder to keep the hosts file in; pass --config PATH")?,
     };
     let config = Config::load(&path)?;
-    let host = config.pick(host.as_deref())?.name.clone();
+    let host = config.pick(host.as_deref())?.clone();
 
     // Events are bounded: a chatty journal waits for the screen, not memory.
     let (events_tx, events) = mpsc::channel(1024);
-    let commands = worker::spawn(Transport::for_host(&host), Duration::from_secs(config.refresh_seconds), events_tx);
-    let app = App::new(&host, Instant::now());
+    let commands =
+        worker::spawn(Transport::for_host(&host.name), Duration::from_secs(config.refresh_seconds), events_tx);
+    let mut app = App::new(&host.name, Instant::now());
+    app.read_only = host.read_only;
+    app.protected = config.protected.clone();
 
     let mut terminal = ratatui::init();
-    let result = run(&mut terminal, app, commands, events).await;
+    let result = run(&mut terminal, app, commands, events, history::default_path()).await;
     ratatui::restore();
     result
 }
@@ -77,12 +88,25 @@ async fn run(
     mut app: App,
     commands: mpsc::UnboundedSender<Command>,
     mut events: mpsc::Receiver<Event>,
+    history: Option<PathBuf>,
 ) -> Result<()> {
     let mut keys = EventStream::new();
     let mut tick = tokio::time::interval(TICK);
     let send = |list: Vec<Command>| {
         for command in list {
             let _ = commands.send(command);
+        }
+    };
+    let take = |app: &mut App, event: Event| {
+        let report = match &event {
+            Event::Acted(report) => Some(report.clone()),
+            _ => None,
+        };
+        send(app.on_event(event));
+        if let Some(report) = report
+            && let Err(e) = record(history.as_deref(), &app.host, &report)
+        {
+            app.history_failed(&e);
         }
     };
     loop {
@@ -96,10 +120,10 @@ async fn run(
                 None => return Ok(()),
             },
             Some(event) = events.recv() => {
-                send(app.on_event(event));
+                take(&mut app, event);
                 // Draw once for a burst, such as the journal's first 200 lines.
                 while let Ok(event) = events.try_recv() {
-                    send(app.on_event(event));
+                    take(&mut app, event);
                 }
             }
             _ = tick.tick() => send(app.on_tick(Instant::now())),
@@ -108,4 +132,10 @@ async fn run(
             return Ok(());
         }
     }
+}
+
+/// Appends an action to the local history (docs/decisions/0010).
+fn record(path: Option<&Path>, host: &str, report: &worker::Report) -> Result<(), String> {
+    let path = path.ok_or("no home folder to keep it in")?;
+    history::append(path, &history::line(host, report)).map_err(|e| format!("{}: {e}", path.display()))
 }

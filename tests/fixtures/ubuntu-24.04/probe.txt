@@ -1,0 +1,5 @@
+name=deck
+uid=1001
+groups=deck
+systemctl=/usr/bin/systemctl
+journalctl=/usr/bin/journalctl

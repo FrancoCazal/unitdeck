@@ -1,17 +1,22 @@
-//! One task per host: it refreshes the units, fetches a unit's details and
-//! follows its journal, and reports back as events. The interface never waits
-//! on it (docs/architecture.md, "The event loop").
+//! One task per host: it refreshes the units, fetches a unit's details,
+//! follows its journal and runs actions, and reports back as events. The
+//! interface never waits on it (docs/architecture.md, "The event loop").
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
-use tokio::sync::mpsc;
+use tokio::sync::{OnceCell, mpsc};
 use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 
-use crate::systemd::{self, LogLine, Unit};
-use crate::transport::{StreamItem, Transport};
+use crate::sudo::{self, Account, SudoRule};
+use crate::systemd::{self, Action, After, LogLine, Unit};
+use crate::transport::{StreamItem, TimedOut, Transport};
+
+/// How long an action may take: past systemd's default of 90 s for a unit to
+/// start or stop, so its own timeout ends the job first.
+pub const ACTION_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
@@ -26,15 +31,54 @@ pub enum Command {
         id: u64,
     },
     Unfollow,
+    /// Run an action the person confirmed (docs/decisions/0004).
+    Act {
+        action: Action,
+        unit: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
     Units(Vec<Unit>),
     RefreshFailed(String),
-    Details { unit: String, result: Result<Vec<(String, String)>, String> },
-    Log { id: u64, line: LogLine },
-    LogEnded { id: u64, reason: Option<String> },
+    Details {
+        unit: String,
+        result: Result<Vec<(String, String)>, String>,
+    },
+    Log {
+        id: u64,
+        line: LogLine,
+    },
+    /// The journal ended; with the rule to add when sudo refused to read it.
+    LogEnded {
+        id: u64,
+        reason: Option<String>,
+        rule: Option<SudoRule>,
+    },
+    Acted(Report),
+}
+
+/// How an action went.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Report {
+    pub action: Action,
+    pub unit: String,
+    /// When it was sent to the host.
+    pub at: SystemTime,
+    pub outcome: Outcome,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    /// systemctl ended well; the unit's state read right after, when that
+    /// answered.
+    Done(Option<After>),
+    /// systemctl, ssh or sudo said why; with the rule to add when sudo would
+    /// not run it.
+    Failed { reason: String, rule: Option<SudoRule> },
+    /// No answer in time. The job may still be running on the host.
+    Unknown(String),
 }
 
 /// Starts the worker for one host. It stops when the command sender is
@@ -63,9 +107,13 @@ async fn run(
     // Set once a host answered the JSON command with something else: its
     // systemd is older than JSON output, so ask for plain text from then on.
     let plain = Arc::new(AtomicBool::new(false));
+    // Who unitdeck is on the host, asked before the first action or journal.
+    let account: Arc<OnceCell<Account>> = Arc::new(OnceCell::new());
     let mut ticker = tokio::time::interval(every);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let (mut details, mut follow): (Option<Task>, Option<Task>) = (None, None);
+    // The interface sends one action at a time; each runs to its end.
+    let mut actions: Vec<Task> = Vec::new();
     // A slow host gets one refresh at a time, not a pile of them; one asked
     // for meanwhile runs when the current one ends.
     let mut refreshing: Option<Task> = None;
@@ -109,14 +157,60 @@ async fn run(
                 Some(Command::Follow { unit, id }) => {
                     // The old journalctl ends before the new one starts.
                     drop(follow.take());
-                    let (transport, events) = (transport.clone(), events.clone());
-                    follow = Some(Task(tokio::spawn(follow_journal(transport, unit, id, events))));
+                    let (transport, account, events) = (transport.clone(), account.clone(), events.clone());
+                    follow = Some(Task(tokio::spawn(follow_journal(transport, account, unit, id, events))));
                 }
                 Some(Command::Unfollow) => follow = None,
+                Some(Command::Act { action, unit }) => {
+                    actions.retain(|task| !task.0.is_finished());
+                    let (transport, account, events) = (transport.clone(), account.clone(), events.clone());
+                    actions.push(Task(tokio::spawn(async move {
+                        let at = SystemTime::now();
+                        let who = account_of(&transport, &account).await;
+                        let outcome = act(&transport, &who, action, &unit).await;
+                        let _ = events.send(Event::Acted(Report { action, unit, at, outcome })).await;
+                    })));
+                }
             },
         }
     }
-    drop((refreshing, details, follow));
+    drop((refreshing, details, follow, actions));
+}
+
+/// The account on the host, asked once. If the host does not answer, the
+/// defaults stand for this time and it is asked again next time.
+async fn account_of(transport: &Transport, cell: &OnceCell<Account>) -> Account {
+    cell.get_or_try_init(|| probe(transport)).await.cloned().unwrap_or_default()
+}
+
+pub async fn probe(transport: &Transport) -> Result<Account, String> {
+    let out = transport.run(sudo::PROBE).await.map_err(|e| format!("{e:#}"))?;
+    if !out.ok() {
+        return Err(out.reason());
+    }
+    Ok(sudo::parse_probe(&out.stdout))
+}
+
+/// `sudo -n systemctl <action> -- <unit>`, or without sudo as root; then the
+/// unit's state, read without sudo.
+pub async fn act(transport: &Transport, who: &Account, action: Action, unit: &str) -> Outcome {
+    let sudo = who.sudo_for_actions();
+    let args = sudo::wrap(systemd::action_args(action, unit), sudo);
+    let out = match transport.run_for(&args, ACTION_TIMEOUT).await {
+        Ok(out) => out,
+        Err(e) if e.downcast_ref::<TimedOut>().is_some() => return Outcome::Unknown(format!("{e:#}")),
+        Err(e) => return Outcome::Failed { reason: format!("{e:#}"), rule: None },
+    };
+    if !out.ok() {
+        let rule = (sudo && sudo::refused(&out.stderr)).then(|| who.rule());
+        let reason = systemd::action_failure(&out.stderr).unwrap_or_else(|| out.reason());
+        return Outcome::Failed { reason, rule };
+    }
+    let after = match transport.run(&systemd::after_args(unit)).await {
+        Ok(out) if out.ok() => Some(systemd::parse_after(&out.stdout)),
+        _ => None,
+    };
+    Outcome::Done(after)
 }
 
 /// The units with their state and whether each is enabled: `list-units` and
@@ -166,11 +260,21 @@ pub async fn show(transport: &Transport, unit: &str) -> Result<Vec<(String, Stri
     Ok(systemd::detail_rows(&systemd::parse_show(&out.stdout)))
 }
 
-async fn follow_journal(transport: Transport, unit: String, id: u64, events: mpsc::Sender<Event>) {
-    let mut stream = match transport.stream(&systemd::journal_args(&unit)) {
+/// `journalctl -f` for the unit; with `sudo -n` when the account is in none of
+/// the journal's groups.
+async fn follow_journal(
+    transport: Transport,
+    account: Arc<OnceCell<Account>>,
+    unit: String,
+    id: u64,
+    events: mpsc::Sender<Event>,
+) {
+    let who = account_of(&transport, &account).await;
+    let sudo = who.sudo_for_journal();
+    let mut stream = match transport.stream(&sudo::wrap(systemd::journal_args(&unit), sudo)) {
         Ok(stream) => stream,
         Err(e) => {
-            let _ = events.send(Event::LogEnded { id, reason: Some(format!("{e:#}")) }).await;
+            let _ = events.send(Event::LogEnded { id, reason: Some(format!("{e:#}")), rule: None }).await;
             return;
         }
     };
@@ -186,7 +290,10 @@ async fn follow_journal(transport: Transport, unit: String, id: u64, events: mps
                 });
                 Event::Log { id, line }
             }
-            StreamItem::Ended(reason) => Event::LogEnded { id, reason },
+            StreamItem::Ended(reason) => {
+                let rule = (sudo && reason.as_deref().is_some_and(sudo::refused)).then(|| who.rule());
+                Event::LogEnded { id, reason, rule }
+            }
         };
         if events.send(event).await.is_err() {
             return;
@@ -204,6 +311,7 @@ mod tests {
     const FILES_JSON: &str = include_str!("../tests/fixtures/ubuntu-24.04/list-unit-files.json");
     const FILES_PLAIN: &str = include_str!("../tests/fixtures/ubuntu-24.04/list-unit-files.txt");
     const SHOW_FAILED: &str = include_str!("../tests/fixtures/ubuntu-24.04/show-failed.txt");
+    const SHOW_RUNNING: &str = include_str!("../tests/fixtures/ubuntu-24.04/show-running.txt");
     const JOURNAL_FAILED: &str = include_str!("../tests/fixtures/ubuntu-24.04/journal-failed.jsonl");
 
     fn enabled_of<'a>(units: &'a [Unit], name: &str) -> Option<&'a str> {
@@ -309,10 +417,10 @@ mod tests {
 
         commands.send(Command::Follow { unit: "unitdeck-fail.service".into(), id: 7 }).unwrap();
         let mut lines = Vec::new();
-        let reason = loop {
+        let (reason, rule) = loop {
             match rx.recv().await.unwrap() {
                 Event::Log { id: 7, line } => lines.push(line),
-                Event::LogEnded { id: 7, reason } => break reason,
+                Event::LogEnded { id: 7, reason, rule } => break (reason, rule),
                 other => panic!("unexpected {other:?}"),
             }
         };
@@ -320,6 +428,124 @@ mod tests {
         assert_eq!(lines[3].message, "could not open /var/lib/broken: No such file or directory");
         assert_eq!(lines[5].message, "-- No entries --", "a line that is not JSON is kept");
         assert_eq!(reason.as_deref(), Some("Connection to web-1 closed by remote host."));
+        assert_eq!(rule, None);
+    }
+
+    const PROBE_DECK: &str = include_str!("../tests/fixtures/ubuntu-24.04/probe.txt");
+    const REFUSED: &str = include_str!("../tests/fixtures/ubuntu-24.04/sudo-refused.txt");
+    const START_FAILED: &str = include_str!("../tests/fixtures/ubuntu-24.04/start-failed.txt");
+
+    fn line(args: &[String]) -> Vec<&str> {
+        args.iter().map(String::as_str).collect()
+    }
+
+    fn deck() -> Account {
+        sudo::parse_probe(PROBE_DECK)
+    }
+
+    #[tokio::test]
+    async fn an_action_runs_with_sudo_and_reads_the_state_after() {
+        let fake = Fake::new();
+        let restart = sudo::wrap(systemd::action_args(Action::Restart, "unitdeck-sleep.service"), true);
+        assert_eq!(restart.join(" "), "sudo -n systemctl restart -- unitdeck-sleep.service");
+        fake.answer(&line(&restart), "");
+        fake.answer(&line(&systemd::after_args("unitdeck-sleep.service")), SHOW_RUNNING);
+        let outcome = act(&Transport::Fake(fake.clone()), &deck(), Action::Restart, "unitdeck-sleep.service").await;
+        let Outcome::Done(Some(after)) = outcome else { panic!("{outcome:?}") };
+        assert_eq!(after.describe(Action::Restart), "active (running)");
+    }
+
+    #[tokio::test]
+    async fn sudo_that_wants_a_password_brings_the_rule() {
+        let fake = Fake::new();
+        let stop = sudo::wrap(systemd::action_args(Action::Stop, "unitdeck-sleep.service"), true);
+        fake.fail(&line(&stop), 1, REFUSED);
+        let outcome = act(&Transport::Fake(fake.clone()), &deck(), Action::Stop, "unitdeck-sleep.service").await;
+        assert_eq!(
+            outcome,
+            Outcome::Failed { reason: "sudo: a password is required".into(), rule: Some(deck().rule()) }
+        );
+        assert_eq!(fake.calls().len(), 1, "nothing is read after a refusal");
+    }
+
+    #[tokio::test]
+    async fn a_unit_that_fails_is_not_a_sudo_problem() {
+        let fake = Fake::new();
+        let start = sudo::wrap(systemd::action_args(Action::Start, "unitdeck-fail.service"), true);
+        fake.fail(&line(&start), 1, START_FAILED);
+        let outcome = act(&Transport::Fake(fake), &deck(), Action::Start, "unitdeck-fail.service").await;
+        assert_eq!(
+            outcome,
+            Outcome::Failed {
+                reason: "Job for unitdeck-fail.service failed because the control process exited with error code."
+                    .into(),
+                rule: None
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn an_action_without_an_answer_is_unknown_not_failed() {
+        let fake = Fake::new();
+        fake.time_out(&sudo::wrap(systemd::action_args(Action::Stop, "slow.service"), true));
+        let outcome = act(&Transport::Fake(fake), &deck(), Action::Stop, "slow.service").await;
+        assert_eq!(outcome, Outcome::Unknown("no answer in 120 s".into()));
+
+        let offline = Fake::new();
+        offline.fail(
+            &line(&sudo::wrap(systemd::action_args(Action::Stop, "a.service"), true)),
+            255,
+            "ssh: connect to host web-1 port 22: Connection refused\n",
+        );
+        let outcome = act(&Transport::Fake(offline), &deck(), Action::Stop, "a.service").await;
+        assert_eq!(
+            outcome,
+            Outcome::Failed { reason: "ssh: connect to host web-1 port 22: Connection refused".into(), rule: None }
+        );
+    }
+
+    #[tokio::test]
+    async fn the_worker_asks_who_it_is_once_and_root_needs_no_sudo() {
+        let fake = Fake::new();
+        fake.answer(systemd::LIST_UNITS_JSON, UNITS_JSON);
+        fake.answer(systemd::LIST_FILES_JSON, FILES_JSON);
+        fake.answer(sudo::PROBE, "name=root\nuid=0\ngroups=root\n");
+        fake.answer(&line(&systemd::action_args(Action::Enable, "unitdeck-sleep.service")), "");
+        fake.answer(&line(&systemd::action_args(Action::Disable, "unitdeck-sleep.service")), "");
+        fake.answer(&line(&systemd::after_args("unitdeck-sleep.service")), SHOW_RUNNING);
+
+        let (tx, mut rx) = mpsc::channel(16);
+        let commands = spawn(Transport::Fake(fake.clone()), Duration::from_secs(3600), tx);
+        assert!(matches!(rx.recv().await.unwrap(), Event::Units(_)));
+        for action in [Action::Enable, Action::Disable] {
+            commands.send(Command::Act { action, unit: "unitdeck-sleep.service".into() }).unwrap();
+            let Event::Acted(report) = rx.recv().await.unwrap() else { panic!("expected the report") };
+            assert_eq!((report.action, report.unit.as_str()), (action, "unitdeck-sleep.service"));
+            assert!(matches!(report.outcome, Outcome::Done(Some(_))), "{:?}", report.outcome);
+        }
+        let calls = fake.calls();
+        assert_eq!(calls.iter().filter(|c| c.starts_with("sh -c")).count(), 1, "{calls:#?}");
+        assert!(!calls.iter().any(|c| c.starts_with("sudo")), "{calls:#?}");
+    }
+
+    #[tokio::test]
+    async fn outside_the_journal_groups_logs_are_read_with_sudo() {
+        let fake = Fake::new();
+        fake.answer(systemd::LIST_UNITS_JSON, UNITS_JSON);
+        fake.answer(systemd::LIST_FILES_JSON, FILES_JSON);
+        fake.answer(sudo::PROBE, PROBE_DECK);
+        let journal = sudo::wrap(systemd::journal_args("unitdeck-fail.service"), true);
+        fake.stream_lines(&journal, vec![StreamItem::Ended(Some("sudo: a password is required".into()))]);
+
+        let (tx, mut rx) = mpsc::channel(16);
+        let commands = spawn(Transport::Fake(fake.clone()), Duration::from_secs(3600), tx);
+        assert!(matches!(rx.recv().await.unwrap(), Event::Units(_)));
+        commands.send(Command::Follow { unit: "unitdeck-fail.service".into(), id: 3 }).unwrap();
+        assert_eq!(
+            rx.recv().await.unwrap(),
+            Event::LogEnded { id: 3, reason: Some("sudo: a password is required".into()), rule: Some(deck().rule()) }
+        );
+        assert!(fake.calls().contains(&journal.join(" ")));
     }
 
     #[tokio::test]

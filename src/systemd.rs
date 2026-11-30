@@ -42,6 +42,148 @@ pub fn show_args(unit: &str) -> Vec<String> {
     ["systemctl", "show", "--no-pager", "-p", &props, "--", unit].map(String::from).to_vec()
 }
 
+/// What a key asks systemd to do to a unit. Each one is confirmed first
+/// (docs/decisions/0004).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    Start,
+    Stop,
+    Restart,
+    Reload,
+    Enable,
+    Disable,
+}
+
+impl Action {
+    pub fn from_key(key: char) -> Option<Action> {
+        Some(match key {
+            's' => Action::Start,
+            't' => Action::Stop,
+            'r' => Action::Restart,
+            'R' => Action::Reload,
+            'e' => Action::Enable,
+            'd' => Action::Disable,
+            _ => return None,
+        })
+    }
+
+    /// systemctl's verb for it, which is also what the history calls it.
+    pub fn verb(self) -> &'static str {
+        match self {
+            Action::Start => "start",
+            Action::Stop => "stop",
+            Action::Restart => "restart",
+            Action::Reload => "reload",
+            Action::Enable => "enable",
+            Action::Disable => "disable",
+        }
+    }
+
+    pub fn done(self) -> &'static str {
+        match self {
+            Action::Start => "started",
+            Action::Stop => "stopped",
+            Action::Restart => "restarted",
+            Action::Reload => "reloaded",
+            Action::Enable => "enabled",
+            Action::Disable => "disabled",
+        }
+    }
+
+    pub fn doing(self) -> &'static str {
+        match self {
+            Action::Start => "starting",
+            Action::Stop => "stopping",
+            Action::Restart => "restarting",
+            Action::Reload => "reloading",
+            Action::Enable => "enabling",
+            Action::Disable => "disabling",
+        }
+    }
+
+    /// What the dialog adds when the verb alone could mislead.
+    pub fn note(self) -> Option<&'static str> {
+        match self {
+            Action::Reload => Some("It reads its configuration again without a restart; not every unit can."),
+            Action::Enable => Some("It will start at boot. It is not started now."),
+            Action::Disable => Some("It will not start at boot. If it is running, it keeps running."),
+            _ => None,
+        }
+    }
+
+    /// The actions that can cut off a protected unit, which ask for its name
+    /// typed: stop, restart and disable.
+    pub fn asks_for_name(self) -> bool {
+        matches!(self, Action::Stop | Action::Restart | Action::Disable)
+    }
+
+    /// Enable and disable change the unit file, not whether the unit runs.
+    pub fn about_unit_file(self) -> bool {
+        matches!(self, Action::Enable | Action::Disable)
+    }
+}
+
+/// `systemctl <verb> -- <unit>`; sudo is put in front by the caller when the
+/// account needs it.
+pub fn action_args(action: Action, unit: &str) -> Vec<String> {
+    ["systemctl", action.verb(), "--", unit].map(String::from).to_vec()
+}
+
+/// Why an action failed: the last line systemctl, sudo or ssh wrote, leaving
+/// out the "See systemctl status ... for details." that follows a failed job.
+pub fn action_failure(stderr: &str) -> Option<String> {
+    stderr
+        .lines()
+        .map(str::trim)
+        .rfind(|line| !line.is_empty() && !(line.starts_with("See ") && line.ends_with("for details.")))
+        .map(str::to_string)
+}
+
+/// What is read right after an action, to say how the unit ended up.
+pub const AFTER_PROPERTIES: &str = "ActiveState,SubState,Result,UnitFileState";
+
+pub fn after_args(unit: &str) -> Vec<String> {
+    ["systemctl", "show", "--no-pager", "-p", AFTER_PROPERTIES, "--", unit].map(String::from).to_vec()
+}
+
+/// A unit's state right after an action.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct After {
+    pub active: String,
+    pub sub: String,
+    pub result: String,
+    pub enabled: String,
+}
+
+pub fn parse_after(text: &str) -> After {
+    let mut after = After::default();
+    for (key, value) in parse_show(text) {
+        match key.as_str() {
+            "ActiveState" => after.active = value,
+            "SubState" => after.sub = value,
+            "Result" => after.result = value,
+            "UnitFileState" => after.enabled = value,
+            _ => {}
+        }
+    }
+    after
+}
+
+impl After {
+    /// How the status line and the history put it: `active (running)`,
+    /// `failed (exit-code)`, or the unit file's state after enable and disable.
+    pub fn describe(&self, action: Action) -> String {
+        if action.about_unit_file() && !self.enabled.is_empty() {
+            return self.enabled.clone();
+        }
+        match self.active.as_str() {
+            "failed" if !self.result.is_empty() => format!("failed ({})", self.result),
+            active if !self.sub.is_empty() => format!("{active} ({})", self.sub),
+            active => active.to_string(),
+        }
+    }
+}
+
 pub fn journal_args(unit: &str) -> Vec<String> {
     vec![
         "journalctl".into(),
@@ -288,10 +430,16 @@ pub fn parse_journal_line(line: &str) -> Option<LogLine> {
     Some(LogLine { time, priority, source, message })
 }
 
-/// Microseconds since the epoch as `MM-DD HH:MM:SS` in UTC, without a
-/// date library: days to a civil date by Howard Hinnant's algorithm.
+/// Microseconds since the epoch as `MM-DD HH:MM:SS` in UTC.
 pub fn format_utc_micros(micros: i64) -> String {
-    let secs = micros.div_euclid(1_000_000);
+    let [_, month, day, h, m, s] = utc_parts(micros.div_euclid(1_000_000));
+    format!("{month:02}-{day:02} {h:02}:{m:02}:{s:02}")
+}
+
+/// Seconds since the epoch as year, month, day, hour, minute and second in
+/// UTC, without a date library: days to a civil date by Howard Hinnant's
+/// algorithm.
+pub fn utc_parts(secs: i64) -> [i64; 6] {
     let days = secs.div_euclid(86_400);
     let rem = secs.rem_euclid(86_400);
     let (h, m, s) = (rem / 3600, (rem % 3600) / 60, rem % 60);
@@ -303,8 +451,8 @@ pub fn format_utc_micros(micros: i64) -> String {
     let mp = (5 * doy + 2) / 153;
     let day = doy - (153 * mp + 2) / 5 + 1;
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let _year = yoe + era * 400 + i64::from(month <= 2);
-    format!("{month:02}-{day:02} {h:02}:{m:02}:{s:02}")
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    [year, month, day, h, m, s]
 }
 
 #[cfg(test)]
@@ -316,8 +464,11 @@ mod tests {
     const FILES_JSON: &str = include_str!("../tests/fixtures/ubuntu-24.04/list-unit-files.json");
     const FILES_PLAIN: &str = include_str!("../tests/fixtures/ubuntu-24.04/list-unit-files.txt");
     const SHOW_FAILED: &str = include_str!("../tests/fixtures/ubuntu-24.04/show-failed.txt");
+    const SHOW_RUNNING: &str = include_str!("../tests/fixtures/ubuntu-24.04/show-running.txt");
     const JOURNAL_FAILED: &str = include_str!("../tests/fixtures/ubuntu-24.04/journal-failed.jsonl");
     const JOURNAL_BYTES: &str = include_str!("../tests/fixtures/journal-bytes.jsonl");
+    const START_FAILED: &str = include_str!("../tests/fixtures/ubuntu-24.04/start-failed.txt");
+    const RELOAD_FAILED: &str = include_str!("../tests/fixtures/ubuntu-24.04/reload-failed.txt");
 
     fn find<'a>(units: &'a [Unit], name: &str) -> &'a Unit {
         units.iter().find(|u| u.name == name).unwrap_or_else(|| panic!("{name} missing"))
@@ -443,6 +594,56 @@ c.service  loaded active   exited        start of something
         assert_eq!(format_utc_micros(1_795_932_842_000_000), "11-29 06:14:02");
         // 2024-02-29T23:59:59Z, a leap day
         assert_eq!(format_utc_micros(1_709_251_199_000_000), "02-29 23:59:59");
+        assert_eq!(utc_parts(1_795_932_842), [2026, 11, 29, 6, 14, 2]);
+        assert_eq!(utc_parts(951_782_400), [2000, 2, 29, 0, 0, 0]);
+    }
+
+    #[test]
+    fn keys_name_the_actions_and_systemctl_gets_the_unit_after_dashes() {
+        let keys: Vec<Option<Action>> = "strRedx".chars().map(Action::from_key).collect();
+        use Action::*;
+        assert_eq!(keys, [Some(Start), Some(Stop), Some(Restart), Some(Reload), Some(Enable), Some(Disable), None]);
+        assert_eq!(action_args(Restart, "nginx.service").join(" "), "systemctl restart -- nginx.service");
+        assert_eq!(action_args(Stop, "-.mount")[2..], ["--", "-.mount"]);
+        let named: Vec<Action> =
+            [Start, Stop, Restart, Reload, Enable, Disable].into_iter().filter(|a| a.asks_for_name()).collect();
+        assert_eq!(named, [Stop, Restart, Disable], "what can cut a protected unit off asks for its name");
+        assert_eq!((Reload.doing(), Reload.done()), ("reloading", "reloaded"));
+        assert!(Enable.note().unwrap().contains("not started now"));
+        assert_eq!(
+            after_args("a.service").join(" "),
+            format!("systemctl show --no-pager -p {AFTER_PROPERTIES} -- a.service")
+        );
+    }
+
+    #[test]
+    fn a_failed_job_says_why_not_where_to_look() {
+        assert_eq!(
+            action_failure(START_FAILED).as_deref(),
+            Some("Job for unitdeck-fail.service failed because the control process exited with error code.")
+        );
+        assert_eq!(action_failure(RELOAD_FAILED).as_deref(), Some(RELOAD_FAILED.trim()));
+        assert_eq!(action_failure("\n  \n"), None);
+    }
+
+    #[test]
+    fn the_state_after_an_action_is_read_from_show() {
+        let running = parse_after(SHOW_RUNNING);
+        assert_eq!(
+            running,
+            After {
+                active: "active".into(),
+                sub: "running".into(),
+                result: "success".into(),
+                enabled: "enabled".into()
+            }
+        );
+        assert_eq!(running.describe(Action::Restart), "active (running)");
+        assert_eq!(running.describe(Action::Enable), "enabled");
+        let failed = parse_after(SHOW_FAILED);
+        assert_eq!(failed.describe(Action::Start), "failed (exit-code)");
+        assert_eq!(failed.describe(Action::Disable), "static", "enable and disable report the unit file");
+        assert_eq!(parse_after("").describe(Action::Stop), "");
     }
 
     #[test]

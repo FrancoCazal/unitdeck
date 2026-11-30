@@ -1,0 +1,2 @@
+Job for unitdeck-fail.service failed because the control process exited with error code.
+See "systemctl status unitdeck-fail.service" and "journalctl -xeu unitdeck-fail.service" for details.

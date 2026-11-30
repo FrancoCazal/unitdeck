@@ -7,14 +7,46 @@ use std::time::{Duration, Instant};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::widgets::TableState;
 
-use crate::systemd::{LogLine, State, Unit};
-use crate::worker::{Command, Event};
+use crate::sudo::SudoRule;
+use crate::systemd::{Action, After, LogLine, State, Unit};
+use crate::worker::{Command, Event, Outcome, Report};
 
 /// How long the selection rests on a unit before its details are fetched, so
 /// holding an arrow key does not send one `systemctl show` per row.
 pub const DETAIL_DELAY: Duration = Duration::from_millis(400);
 /// The journal pane keeps at most this many lines.
 pub const LOG_LIMIT: usize = 5000;
+/// How long a result that went well, or a note, stays on the status line.
+/// Failures stay until the next action.
+pub const STATUS_FOR: Duration = Duration::from_secs(10);
+
+/// A dialog over everything else; it takes the keys while it is open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Dialog {
+    /// "Restart nginx.service on web-1?" For a protected unit, `typed` holds
+    /// what has been typed of its name so far (docs/decisions/0004).
+    Confirm { action: Action, unit: String, typed: Option<String> },
+    /// sudo would not run the action without a password: what failed, and the
+    /// rule to add (docs/decisions/0006).
+    Rule { failed: String, rule: SudoRule },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tone {
+    Pending,
+    Done,
+    Failed,
+    Note,
+}
+
+/// The line above the keys: the action running, how the last one went, or a
+/// note about a key that does nothing here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Status {
+    pub text: String,
+    pub tone: Tone,
+    pub since: Instant,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Focus {
@@ -39,6 +71,8 @@ pub struct Logs {
     pub scroll: usize,
     /// Set when journalctl ended, with its reason when it failed.
     pub ended: Option<Option<String>>,
+    /// When sudo would not read the journal: the rule to add.
+    pub rule: Option<SudoRule>,
 }
 
 pub struct App {
@@ -61,10 +95,20 @@ pub struct App {
     /// Rows that fit in the unit table and the log pane, set when drawn.
     pub unit_page: usize,
     pub log_page: usize,
+    /// From the hosts file: no action is offered on this host.
+    pub read_only: bool,
+    /// Units whose stop, restart and disable need their name typed.
+    pub protected: Vec<String>,
+    pub dialog: Option<Dialog>,
+    pub status: Option<Status>,
+    /// The action sent and not answered yet. One at a time.
+    pub pending: Option<(Action, String)>,
     selected: Option<String>,
     last_index: usize,
     detail_due: Option<(String, Instant)>,
     next_follow: u64,
+    /// `q` was pressed once while an action was running.
+    quit_armed: bool,
 }
 
 impl App {
@@ -86,10 +130,16 @@ impl App {
             now,
             unit_page: 10,
             log_page: 10,
+            read_only: false,
+            protected: Vec::new(),
+            dialog: None,
+            status: None,
+            pending: None,
             selected: None,
             last_index: 0,
             detail_due: None,
             next_follow: 1,
+            quit_armed: false,
         }
     }
 
@@ -119,9 +169,9 @@ impl App {
 
     pub fn on_event(&mut self, event: Event) -> Vec<Command> {
         match event {
-            Event::Units(mut units) => {
-                units.sort_by(|a, b| (a.state(), &a.name).cmp(&(b.state(), &b.name)));
+            Event::Units(units) => {
                 self.units = units;
+                self.sort_units();
                 self.answered_at = Some(self.now);
                 self.error = None;
                 let before = self.selected.clone();
@@ -153,17 +203,96 @@ impl App {
                     }
                 }
             }
-            Event::LogEnded { id, reason } => {
+            Event::LogEnded { id, reason, rule } => {
                 if let Some(logs) = self.logs.as_mut().filter(|l| l.id == id) {
                     logs.ended = Some(reason);
+                    logs.rule = rule;
                 }
             }
+            Event::Acted(report) => return self.acted(report),
         }
         Vec::new()
     }
 
+    /// An action's answer: the status line says how it went, the row takes the
+    /// state read right after, and the host is refreshed. A refusal from sudo
+    /// opens the rule to add.
+    fn acted(&mut self, report: Report) -> Vec<Command> {
+        let Report { action, unit, outcome, .. } = report;
+        self.pending = None;
+        self.quit_armed = false;
+        let on = format!("{unit} on {}", self.host);
+        let (text, tone) = match outcome {
+            Outcome::Done(None) => (format!("{} {on}", action.done()), Tone::Done),
+            Outcome::Done(Some(after)) => {
+                let state = after.describe(action);
+                let tone = if after.active == "failed" { Tone::Failed } else { Tone::Done };
+                self.apply(&unit, &after);
+                let text = if state.is_empty() {
+                    format!("{} {on}", action.done())
+                } else {
+                    format!("{} {on} · now {state}", action.done())
+                };
+                (text, tone)
+            }
+            Outcome::Failed { reason, rule } => {
+                let text = format!("{} {on} failed: {reason}", action.verb());
+                if let Some(rule) = rule {
+                    self.dialog = Some(Dialog::Rule { failed: text.clone(), rule });
+                }
+                (text, Tone::Failed)
+            }
+            Outcome::Unknown(reason) => {
+                (format!("{} {on}: {reason}; the job may still be running there", action.verb()), Tone::Failed)
+            }
+        };
+        self.status = Some(Status { text, tone, since: self.now });
+        vec![Command::Refresh]
+    }
+
+    /// Puts the state read after an action on its row, before the refresh.
+    fn apply(&mut self, name: &str, after: &After) {
+        let Some(unit) = self.units.iter_mut().find(|u| u.name == name) else { return };
+        if !after.active.is_empty() {
+            unit.active = after.active.clone();
+        }
+        if !after.sub.is_empty() {
+            unit.sub = after.sub.clone();
+        }
+        if !after.enabled.is_empty() {
+            unit.enabled = Some(after.enabled.clone());
+        }
+        self.sort_units();
+        self.reconcile();
+    }
+
+    fn sort_units(&mut self) {
+        self.units.sort_by(|a, b| (a.state(), &a.name).cmp(&(b.state(), &b.name)));
+    }
+
+    /// A message about a key that did nothing, such as an action on a
+    /// read-only host.
+    fn note(&mut self, text: String) {
+        self.status = Some(Status { text, tone: Tone::Note, since: self.now });
+    }
+
+    /// The history could not be written; the action itself stands.
+    pub fn history_failed(&mut self, error: &str) {
+        let text = match self.status.take() {
+            Some(status) => format!("{} · not written to the history: {error}", status.text),
+            None => format!("not written to the history: {error}"),
+        };
+        self.status = Some(Status { text, tone: Tone::Failed, since: self.now });
+    }
+
     pub fn on_tick(&mut self, now: Instant) -> Vec<Command> {
         self.now = now;
+        if let Some(status) = &self.status
+            && matches!(status.tone, Tone::Done | Tone::Note)
+            && now.saturating_duration_since(status.since) >= STATUS_FOR
+        {
+            self.status = None;
+        }
         match self.detail_due.take() {
             Some((unit, at)) if at <= now => vec![Command::Show(unit)],
             due => {
@@ -178,9 +307,12 @@ impl App {
             self.quit = true;
             return Vec::new();
         }
+        if let Some(dialog) = self.dialog.take() {
+            return self.dialog_key(dialog, key);
+        }
         if self.help {
             match key.code {
-                KeyCode::Char('q') => self.quit = true,
+                KeyCode::Char('q') => self.ask_quit(),
                 _ => self.help = false,
             }
             return Vec::new();
@@ -205,9 +337,16 @@ impl App {
             self.reconcile();
             return Vec::new();
         }
+        let plain = !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        if let KeyCode::Char(c) = key.code
+            && plain
+            && let Some(action) = Action::from_key(c)
+        {
+            return self.ask(action);
+        }
         let logs_focused = self.focus == Focus::Logs && self.logs.is_some();
         match key.code {
-            KeyCode::Char('q') => self.quit = true,
+            KeyCode::Char('q') => self.ask_quit(),
             KeyCode::Char('?') => self.help = true,
             KeyCode::F(5) => return vec![Command::Refresh],
             KeyCode::Char('/') => {
@@ -242,6 +381,72 @@ impl App {
             _ => {}
         }
         Vec::new()
+    }
+
+    /// `q` quits, unless an action is running: then it takes a second `q`, so
+    /// an action is not left out of the history by accident.
+    fn ask_quit(&mut self) {
+        match &self.pending {
+            Some((action, unit)) if !self.quit_armed => {
+                self.quit_armed = true;
+                let text = format!("{} {unit} on {}… q again to quit without waiting", action.doing(), self.host);
+                self.status = Some(Status { text, tone: Tone::Pending, since: self.now });
+            }
+            _ => self.quit = true,
+        }
+    }
+
+    /// An action key on the selected unit opens its dialog, if the host takes
+    /// actions and none is running.
+    fn ask(&mut self, action: Action) -> Vec<Command> {
+        let Some(unit) = self.selected.clone() else { return Vec::new() };
+        if self.read_only {
+            self.note(format!("{} is read-only: no actions here (read_only in the hosts file)", self.host));
+            return Vec::new();
+        }
+        // The status line already shows the one running.
+        if self.pending.is_some() {
+            return Vec::new();
+        }
+        let typed = (action.asks_for_name() && self.protected.contains(&unit)).then(String::new);
+        self.dialog = Some(Dialog::Confirm { action, unit, typed });
+        Vec::new()
+    }
+
+    /// `y` confirms; any other key cancels. A protected unit takes its name
+    /// typed and `Enter`, or `Esc` to cancel. The rule closes with any key.
+    fn dialog_key(&mut self, dialog: Dialog, key: KeyEvent) -> Vec<Command> {
+        let plain = !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        match dialog {
+            Dialog::Rule { .. } => Vec::new(),
+            Dialog::Confirm { action, unit, typed: None } => {
+                if plain && key.code == KeyCode::Char('y') {
+                    self.send_action(action, unit)
+                } else {
+                    Vec::new()
+                }
+            }
+            Dialog::Confirm { action, unit, typed: Some(mut typed) } => {
+                match key.code {
+                    KeyCode::Esc => return Vec::new(),
+                    KeyCode::Enter if typed == unit => return self.send_action(action, unit),
+                    KeyCode::Backspace => {
+                        typed.pop();
+                    }
+                    KeyCode::Char(c) if plain => typed.push(c),
+                    _ => {}
+                }
+                self.dialog = Some(Dialog::Confirm { action, unit, typed: Some(typed) });
+                Vec::new()
+            }
+        }
+    }
+
+    fn send_action(&mut self, action: Action, unit: String) -> Vec<Command> {
+        let text = format!("{} {unit} on {}…", action.doing(), self.host);
+        self.status = Some(Status { text, tone: Tone::Pending, since: self.now });
+        self.pending = Some((action, unit.clone()));
+        vec![Command::Act { action, unit }]
     }
 
     fn move_units(&mut self, delta: isize) -> Vec<Command> {
@@ -279,7 +484,7 @@ impl App {
         }
         let id = self.next_follow;
         self.next_follow += 1;
-        self.logs = Some(Logs { unit: unit.clone(), id, lines: VecDeque::new(), scroll: 0, ended: None });
+        self.logs = Some(Logs { unit: unit.clone(), id, lines: VecDeque::new(), scroll: 0, ended: None, rule: None });
         vec![Command::Follow { unit, id }]
     }
 
@@ -480,7 +685,7 @@ mod tests {
         app.on_key(key(KeyCode::End));
         assert_eq!(app.logs.as_ref().unwrap().scroll, 0);
 
-        app.on_event(Event::LogEnded { id: 1, reason: Some("Connection closed".into()) });
+        app.on_event(Event::LogEnded { id: 1, reason: Some("Connection closed".into()), rule: None });
         assert_eq!(app.logs.as_ref().unwrap().ended, Some(Some("Connection closed".into())));
         assert_eq!(app.on_key(key(KeyCode::Esc)), vec![Command::Unfollow]);
         assert_eq!((app.logs.is_none(), app.focus), (true, Focus::Units));
@@ -506,6 +711,212 @@ mod tests {
         app.on_key(key(KeyCode::Down));
         let other = app.selected().unwrap().to_string();
         assert_eq!(app.on_key(key(KeyCode::Char('l'))), vec![Command::Follow { unit: other, id: 2 }]);
+    }
+
+    fn send(app: &mut App, text: &str) -> Vec<Command> {
+        text.chars().flat_map(|c| app.on_key(key(KeyCode::Char(c)))).collect()
+    }
+
+    fn done(action: Action, unit: &str, after: After) -> Event {
+        let outcome = Outcome::Done(Some(after));
+        Event::Acted(Report { action, unit: unit.into(), at: std::time::UNIX_EPOCH, outcome })
+    }
+
+    fn running() -> After {
+        After { active: "active".into(), sub: "running".into(), result: "success".into(), enabled: "static".into() }
+    }
+
+    #[test]
+    fn an_action_asks_first_and_y_sends_it() {
+        let mut app = loaded(Instant::now());
+        assert!(send(&mut app, "s").is_empty(), "nothing goes to the host before the answer");
+        assert_eq!(
+            app.dialog,
+            Some(Dialog::Confirm { action: Action::Start, unit: "unitdeck-fail.service".into(), typed: None })
+        );
+        assert_eq!(
+            send(&mut app, "y"),
+            vec![Command::Act { action: Action::Start, unit: "unitdeck-fail.service".into() }]
+        );
+        assert_eq!(app.dialog, None);
+        assert_eq!(app.pending, Some((Action::Start, "unitdeck-fail.service".into())));
+        let status = app.status.as_ref().unwrap();
+        assert_eq!((status.text.as_str(), status.tone), ("starting unitdeck-fail.service on web-1…", Tone::Pending));
+    }
+
+    #[test]
+    fn any_other_key_cancels() {
+        let mut app = loaded(Instant::now());
+        for cancel in [key(KeyCode::Char('n')), key(KeyCode::Enter), key(KeyCode::Esc), key(KeyCode::Char('Y'))] {
+            send(&mut app, "r");
+            assert!(app.dialog.is_some());
+            assert!(app.on_key(cancel).is_empty(), "{cancel:?}");
+            assert_eq!((app.dialog.as_ref(), app.pending.as_ref()), (None, None), "{cancel:?}");
+        }
+        assert!(app.logs.is_none(), "the key that cancels does nothing else");
+        assert!(!app.quit);
+    }
+
+    #[test]
+    fn protected_units_need_their_name_typed_to_stop_restart_or_disable() {
+        let mut app = App::new("web-1", Instant::now());
+        app.protected = vec!["ssh.service".into()];
+        app.on_event(Event::Units(vec![unit("nginx.service", "active"), unit("ssh.service", "active")]));
+        app.on_key(key(KeyCode::Down));
+        assert_eq!(app.selected(), Some("ssh.service"));
+
+        send(&mut app, "s");
+        assert!(matches!(app.dialog, Some(Dialog::Confirm { typed: None, .. })), "starting it is a plain yes");
+        send(&mut app, "n");
+
+        send(&mut app, "t");
+        assert!(send(&mut app, "y").is_empty(), "y is not enough");
+        app.on_key(key(KeyCode::Backspace));
+        assert!(send(&mut app, "ssh.servic").is_empty());
+        assert!(app.on_key(key(KeyCode::Enter)).is_empty(), "a name that does not match keeps the dialog open");
+        assert!(send(&mut app, "q").is_empty() && !app.quit, "q is typed, it does not quit");
+        app.on_key(key(KeyCode::Backspace));
+        send(&mut app, "e");
+        assert_eq!(
+            app.on_key(key(KeyCode::Enter)),
+            vec![Command::Act { action: Action::Stop, unit: "ssh.service".into() }]
+        );
+
+        let mut app = App::new("web-1", Instant::now());
+        app.protected = vec!["ssh.service".into()];
+        app.on_event(Event::Units(vec![unit("ssh.service", "active")]));
+        send(&mut app, "d");
+        send(&mut app, "ssh");
+        app.on_key(key(KeyCode::Esc));
+        assert_eq!((app.dialog, app.pending), (None, None), "Esc cancels");
+    }
+
+    #[test]
+    fn a_read_only_host_offers_no_actions() {
+        let mut app = loaded(Instant::now());
+        app.read_only = true;
+        for c in "strRed".chars() {
+            assert!(send(&mut app, &c.to_string()).is_empty());
+            assert_eq!(app.dialog, None);
+        }
+        let status = app.status.as_ref().unwrap();
+        assert_eq!(status.tone, Tone::Note);
+        assert!(status.text.contains("web-1 is read-only"), "{}", status.text);
+    }
+
+    #[test]
+    fn one_action_at_a_time() {
+        let mut app = loaded(Instant::now());
+        send(&mut app, "ry");
+        assert!(send(&mut app, "t").is_empty());
+        assert_eq!(app.dialog, None, "no second dialog while one runs");
+        assert!(app.on_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL)).is_empty());
+    }
+
+    #[test]
+    fn the_answer_updates_the_row_says_how_it_went_and_refreshes() {
+        let start = Instant::now();
+        let mut app = loaded(start);
+        send(&mut app, "ry");
+        let commands = app.on_event(done(Action::Restart, "unitdeck-fail.service", running()));
+        assert_eq!(commands, vec![Command::Refresh]);
+        assert_eq!(app.pending, None);
+        let row = app.units.iter().find(|u| u.name == "unitdeck-fail.service").unwrap();
+        assert_eq!(
+            (row.active.as_str(), row.sub.as_str(), row.enabled.as_deref()),
+            ("active", "running", Some("static"))
+        );
+        assert_eq!(app.failed_count(), 0);
+        assert_eq!(app.selected(), Some("unitdeck-fail.service"), "the selection follows the unit to its new row");
+        let status = app.status.clone().unwrap();
+        assert_eq!(status.text, "restarted unitdeck-fail.service on web-1 · now active (running)");
+        assert_eq!(status.tone, Tone::Done);
+
+        app.on_tick(start + STATUS_FOR / 2);
+        assert!(app.status.is_some());
+        app.on_tick(start + STATUS_FOR);
+        assert_eq!(app.status, None, "a result that went well fades");
+    }
+
+    #[test]
+    fn a_unit_that_fails_after_starting_shows_red() {
+        let mut app = loaded(Instant::now());
+        send(&mut app, "sy");
+        let failed = After { active: "failed".into(), sub: "failed".into(), result: "exit-code".into(), ..running() };
+        app.on_event(done(Action::Start, "unitdeck-fail.service", failed));
+        let status = app.status.as_ref().unwrap();
+        assert_eq!(status.text, "started unitdeck-fail.service on web-1 · now failed (exit-code)");
+        assert_eq!(status.tone, Tone::Failed);
+    }
+
+    #[test]
+    fn a_refusal_from_sudo_opens_the_rule_and_stays() {
+        let start = Instant::now();
+        let mut app = loaded(start);
+        send(&mut app, "ty");
+        let rule = SudoRule { account: "deck".into(), line: "deck ALL=(root) NOPASSWD: /usr/bin/systemctl".into() };
+        let outcome = Outcome::Failed { reason: "sudo: a password is required".into(), rule: Some(rule.clone()) };
+        let report =
+            Report { action: Action::Stop, unit: "unitdeck-fail.service".into(), at: std::time::UNIX_EPOCH, outcome };
+        app.on_event(Event::Acted(report));
+        let failed = "stop unitdeck-fail.service on web-1 failed: sudo: a password is required".to_string();
+        assert_eq!(app.dialog, Some(Dialog::Rule { failed: failed.clone(), rule }));
+        assert!(send(&mut app, "l").is_empty(), "the key that closes the rule does nothing else");
+        assert_eq!((app.dialog.as_ref(), app.logs.as_ref()), (None, None));
+        app.on_tick(start + STATUS_FOR * 6);
+        assert_eq!(app.status.as_ref().map(|s| (s.text.as_str(), s.tone)), Some((failed.as_str(), Tone::Failed)));
+    }
+
+    #[test]
+    fn no_answer_is_not_called_a_failure_of_the_unit() {
+        let mut app = loaded(Instant::now());
+        send(&mut app, "ty");
+        let outcome = Outcome::Unknown("no answer in 120 s".into());
+        app.on_event(Event::Acted(Report {
+            action: Action::Stop,
+            unit: "unitdeck-fail.service".into(),
+            at: std::time::UNIX_EPOCH,
+            outcome,
+        }));
+        let text = &app.status.as_ref().unwrap().text;
+        assert_eq!(text, "stop unitdeck-fail.service on web-1: no answer in 120 s; the job may still be running there");
+        app.history_failed("Permission denied (os error 13)");
+        assert!(
+            app.status
+                .as_ref()
+                .unwrap()
+                .text
+                .ends_with("there · not written to the history: Permission denied (os error 13)")
+        );
+    }
+
+    #[test]
+    fn quitting_while_an_action_runs_takes_a_second_q() {
+        let mut app = loaded(Instant::now());
+        send(&mut app, "ry");
+        send(&mut app, "q");
+        assert!(!app.quit);
+        assert!(app.status.as_ref().unwrap().text.ends_with("q again to quit without waiting"));
+        send(&mut app, "q");
+        assert!(app.quit);
+
+        let mut app = loaded(Instant::now());
+        send(&mut app, "ry");
+        send(&mut app, "q");
+        app.on_event(done(Action::Restart, "unitdeck-fail.service", running()));
+        send(&mut app, "q");
+        assert!(app.quit, "once it answered, one q is enough");
+    }
+
+    #[test]
+    fn a_journal_that_sudo_would_not_read_keeps_the_rule() {
+        let mut app = loaded(Instant::now());
+        app.on_key(key(KeyCode::Char('l')));
+        let rule = SudoRule { account: "deck".into(), line: "deck ALL=...".into() };
+        let reason = Some("sudo: a password is required".to_string());
+        app.on_event(Event::LogEnded { id: 1, reason: reason.clone(), rule: Some(rule.clone()) });
+        let logs = app.logs.as_ref().unwrap();
+        assert_eq!((logs.ended.clone(), logs.rule.clone()), (Some(reason), Some(rule)));
     }
 
     #[test]
