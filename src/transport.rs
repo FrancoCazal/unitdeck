@@ -16,6 +16,19 @@ use tokio::sync::mpsc;
 /// How long a command may take before it counts as failed.
 pub const RUN_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// A command that did not end in time. Its process is killed; on a host, what
+/// it started may still be running there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TimedOut(pub Duration);
+
+impl std::fmt::Display for TimedOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "no answer in {} s", self.0.as_secs())
+    }
+}
+
+impl std::error::Error for TimedOut {}
+
 /// What a command printed and how it ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Output {
@@ -72,10 +85,16 @@ impl Transport {
     }
 
     pub async fn run<S: AsRef<str>>(&self, args: &[S]) -> Result<Output> {
+        self.run_for(args, RUN_TIMEOUT).await
+    }
+
+    /// Runs a command that may take up to `timeout`; past it, the error is a
+    /// [`TimedOut`].
+    pub async fn run_for<S: AsRef<str>>(&self, args: &[S], timeout: Duration) -> Result<Output> {
         let args: Vec<String> = args.iter().map(|a| a.as_ref().to_string()).collect();
         #[cfg(test)]
         if let Transport::Fake(fake) = self {
-            return fake.run(&args);
+            return fake.run(&args, timeout);
         }
         let mut child = self.command(&args)?.spawn().context(self.spawn_context())?;
         let mut stdout = child.stdout.take().expect("piped");
@@ -88,9 +107,9 @@ impl Transport {
             let status = child.wait().await?;
             Ok::<_, std::io::Error>(Output { status: status.code(), stdout: out, stderr: err })
         };
-        match tokio::time::timeout(RUN_TIMEOUT, work).await {
+        match tokio::time::timeout(timeout, work).await {
             Ok(result) => Ok(result?),
-            Err(_) => Err(anyhow!("no answer in {} s", RUN_TIMEOUT.as_secs())),
+            Err(_) => Err(TimedOut(timeout).into()),
         }
     }
 
@@ -168,9 +187,17 @@ pub fn shell_quote(arg: &str) -> String {
 #[cfg(test)]
 #[derive(Default)]
 pub struct Fake {
-    replies: Mutex<HashMap<String, VecDeque<Result<Output, String>>>>,
+    replies: Mutex<HashMap<String, VecDeque<Reply>>>,
     streams: Mutex<HashMap<String, Vec<StreamItem>>>,
     calls: Mutex<Vec<String>>,
+}
+
+#[cfg(test)]
+#[derive(Clone)]
+enum Reply {
+    Output(Output),
+    Error(String),
+    TimedOut,
 }
 
 #[cfg(test)]
@@ -194,8 +221,18 @@ impl Fake {
         self.reply(command, Err(message.into()));
     }
 
-    pub fn reply(&self, command: &[&str], reply: Result<Output, String>) {
-        self.replies.lock().unwrap().entry(command.join(" ")).or_default().push_back(reply);
+    /// The command takes longer than its timeout.
+    pub fn time_out<S: AsRef<str>>(&self, command: &[S]) {
+        self.push(command, Reply::TimedOut);
+    }
+
+    pub fn reply<S: AsRef<str>>(&self, command: &[S], reply: Result<Output, String>) {
+        self.push(command, reply.map_or_else(Reply::Error, Reply::Output));
+    }
+
+    fn push<S: AsRef<str>>(&self, command: &[S], reply: Reply) {
+        let key = command.iter().map(|s| s.as_ref()).collect::<Vec<_>>().join(" ");
+        self.replies.lock().unwrap().entry(key).or_default().push_back(reply);
     }
 
     pub fn stream_lines<S: AsRef<str>>(&self, command: &[S], items: Vec<StreamItem>) {
@@ -207,13 +244,17 @@ impl Fake {
         self.calls.lock().unwrap().clone()
     }
 
-    fn run(&self, args: &[String]) -> Result<Output> {
+    fn run(&self, args: &[String], timeout: Duration) -> Result<Output> {
         let key = args.join(" ");
         self.calls.lock().unwrap().push(key.clone());
         let mut replies = self.replies.lock().unwrap();
         let queue = replies.get_mut(&key).ok_or_else(|| anyhow!("fake: nothing recorded for `{key}`"))?;
         let reply = if queue.len() > 1 { queue.pop_front() } else { queue.front().cloned() };
-        reply.expect("non-empty").map_err(|e| anyhow!(e))
+        match reply.expect("non-empty") {
+            Reply::Output(output) => Ok(output),
+            Reply::Error(message) => Err(anyhow!(message)),
+            Reply::TimedOut => Err(TimedOut(timeout).into()),
+        }
     }
 
     fn stream(&self, args: &[String]) -> Stream {
@@ -283,6 +324,28 @@ mod tests {
         let local = Transport::Local;
         let out = local.run(&["sh", "-c", "echo hi; echo oops >&2; exit 4"]).await.unwrap();
         assert_eq!((out.status, out.stdout.as_str(), out.reason().as_str()), (Some(4), "hi\n", "oops"));
+    }
+
+    #[tokio::test]
+    async fn a_timeout_is_its_own_error_with_the_time_it_waited() {
+        let fake = Fake::new();
+        fake.time_out(&["systemctl", "stop", "--", "slow.service"]);
+        fake.error(&["systemctl", "stop", "--", "gone.service"], "ssh: Could not resolve hostname web-9");
+        let transport = Transport::Fake(fake);
+        let err = transport.run_for(&["systemctl", "stop", "--", "slow.service"], Duration::from_secs(120)).await;
+        assert_eq!(err.unwrap_err().to_string(), "no answer in 120 s");
+        let err = transport.run(&["systemctl", "stop", "--", "slow.service"]).await.unwrap_err();
+        assert_eq!(err.downcast_ref::<TimedOut>(), Some(&TimedOut(RUN_TIMEOUT)));
+        let err = transport.run(&["systemctl", "stop", "--", "gone.service"]).await.unwrap_err();
+        assert!(err.downcast_ref::<TimedOut>().is_none(), "a failure is not a timeout");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_command_past_its_timeout_is_timed_out_not_failed() {
+        let err = Transport::Local.run_for(&["sleep", "5"], Duration::from_millis(200)).await.unwrap_err();
+        assert_eq!(err.downcast_ref::<TimedOut>(), Some(&TimedOut(Duration::from_millis(200))));
+        assert_eq!(TimedOut(Duration::from_secs(120)).to_string(), "no answer in 120 s");
     }
 
     #[cfg(unix)]
