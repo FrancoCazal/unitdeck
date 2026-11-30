@@ -3,7 +3,7 @@
 unitdeck is one Rust binary: a terminal interface on one side, a transport per host on the
 other, and channels between them. The interface never waits on a host; hosts never draw.
 
-> 0.1 is built as described here; the parts for 0.2 to 0.6 (actions, several hosts, editing,
+> 0.1 and 0.2 are built as described here; the parts for 0.3 to 0.6 (several hosts, editing,
 > containers) are still design, and their names may change when the code is written.
 
 ## Components
@@ -41,6 +41,7 @@ flowchart LR
 | Transport | Runs a command on a host and returns its output or its lines: SSH, local, or a fake in tests |
 | Parsers | Pure functions from `systemctl`, `journalctl` and `docker` output to units, containers, stats, properties and log lines |
 | Config | Hosts, refresh intervals, the units and containers that ask twice, read-only mode, Docker per host |
+| History | Appends each action to a local file: time, host, unit, action, result |
 
 ## The event loop
 
@@ -95,23 +96,39 @@ sequenceDiagram
   participant H as Host
 
   P->>A: r on nginx.service
-  A-->>P: dialog: restart nginx.service on web-1?
+  A-->>P: dialog: Restart nginx.service on web-1?
   P->>A: y
-  A->>W: Restart(nginx.service)
-  W->>H: sudo -n systemctl restart nginx.service
+  A->>W: Act(Restart, nginx.service)
+  W->>H: id, groups, where systemctl is (once per host)
+  W->>H: sudo -n systemctl restart -- nginx.service
   H-->>W: exit 0, or the error
-  W->>H: systemctl show nginx.service -p ActiveState,SubState,Result
-  W-->>A: ActionDone or ActionFailed, with the new state
-  A-->>P: status line, the row updated
+  W->>H: systemctl show -p ActiveState,SubState,Result,UnitFileState -- nginx.service
+  W-->>A: Acted: done with the new state, failed with why, or no answer
+  A-->>P: status line, the row updated, a refresh
+  A->>A: one line in the history file
 ```
 
-- Every action that changes a host opens a dialog naming the action, the unit and the host
-  ([0004](decisions/0004-every-change-asks-first.md)).
+- Every action that changes a host opens a dialog naming the action, the unit and the host;
+  `y` confirms and any other key cancels ([0004](decisions/0004-every-change-asks-first.md)).
 - Units in the `protected` list (by default `sshd`, `ssh`, `systemd-networkd`,
-  `NetworkManager`) need the unit's name typed, not just `y`.
-- A failed `sudo -n` (a password is required) says how to set the sudo rule
+  `NetworkManager`) need the unit's name typed and `Enter` to stop, restart or disable them.
+- A host with `read_only = true` opens no dialog; the status line says why.
+- One action at a time per host. The status line shows it running, with the seconds it has
+  taken, and `q` asks twice while it runs.
+- The first action or journal on a host asks who unitdeck is there: the account, its uid and
+  groups, and the paths of `systemctl` and `journalctl`. As root, actions run without sudo.
+- `systemctl` waits for the job to end, up to 120 s, more than the 90 s systemd gives a unit by
+  default to start or stop. Past that, the result is "no answer": the process is killed here, and
+  the job may still end on the host, where the next refresh sees it.
+- A failed `sudo -n` (a password is required, or the command is not allowed) opens a dialog with
+  the rule to add, filled in with the account and the paths found on the host
   ([0006](decisions/0006-privilege-without-stored-passwords.md)).
-- Each action is written to a local history file: time, host, unit, action, result.
+- When `systemctl` fails, the reason shown is its last line without the "See systemctl status ...
+  for details." that follows; a unit that starts and then fails shows red with its result, such
+  as `now failed (exit-code)`.
+- Each action is written to a local history file: time, host, unit, action, result
+  ([0010](decisions/0010-the-history-of-actions.md)). The event loop writes it when the answer
+  comes, so the workers never touch local files.
 
 ## Logs
 
@@ -119,6 +136,8 @@ sequenceDiagram
 
 - The worker runs `journalctl -u <unit> -n 200 -f -o json` as a long-lived process over SSH and
   sends each line as an event; closing the pane kills the process.
+- An account in none of the journal's groups (`systemd-journal`, `adm`, `wheel`) reads it with
+  `sudo -n journalctl`. If sudo refuses, the pane shows the group to join and the rule to add.
 - JSON gives the priority, so errors and warnings are colored; `MESSAGE` fields sent as byte
   arrays are decoded.
 - The pane keeps at most 5,000 lines. Times are UTC, and the title says so.
@@ -233,9 +252,13 @@ enum Transport {
 
 impl Transport {
     async fn run(&self, args: &[&str]) -> Result<Output>;   // 20 s timeout
+    async fn run_for(&self, args: &[&str], timeout: Duration) -> Result<Output>; // actions: 120 s
     fn stream(&self, args: &[&str]) -> Result<Stream>;      // journalctl -f, ends when dropped
 }
 ```
+
+A command that runs past its timeout fails with a `TimedOut` error, so an action without an
+answer is told apart from one that failed.
 
 - **SSH**: `ssh -o BatchMode=yes -o ConnectTimeout=10 -- <host> <command>`, with each argument
   quoted for the remote shell and `--` so a host name is never read as an option. `BatchMode` makes a host that would ask for a password fail at once, instead of
@@ -272,16 +295,22 @@ name = "local"          # this machine, when it runs Linux
 
 - **Parsers**, against outputs recorded from a real systemd (255, Ubuntu 24.04) in
   `tests/fixtures`, including the plain-text fallback and its `JOB` column, and a journal line
-  whose `MESSAGE` is bytes. Ubuntu 22.04 and Debian 12 come as they are recorded.
+  whose `MESSAGE` is bytes. From the same host: the probe of an account in no journal group,
+  sudo refusing it, and what `systemctl` says when a start fails and when a unit has no reload.
+  Ubuntu 22.04 and Debian 12 come as they are recorded.
 - **The state**, by feeding it keys and events and checking what it would draw, with ratatui's
-  `TestBackend`.
+  `TestBackend`: the dialogs, a protected unit's typed name, a read-only host, one action at a
+  time, the rule when sudo refuses.
 - **Workers**, against the fake transport: a host that times out, a `sudo` that needs a
-  password, a unit that fails to restart; from 0.5, a host without Docker and a container that
-  will not stop.
+  password, a unit that fails to start, an action without an answer, root without sudo, a
+  journal read with sudo; from 0.5, a host without Docker and a container that will not stop.
+- **The history**, its line format and a file appended to twice.
 - **Docker parsers (0.5)**, against `docker ps`, `docker stats` and `docker inspect` output
   recorded from a real Docker, with Compose and plain containers.
 - By hand, before a release: unitdeck over real SSH to a systemd booted in its own PID and
-  mount namespace, with a unit that fails and one that runs.
+  mount namespace, with a unit that fails and one that runs; from 0.2, also one that takes
+  longer than the action timeout, and an account first without and then with the sudo rule. The
+  [roadmap](roadmap.md) lists what each version was checked against.
 - Later, an automated integration test against a container running systemd, and one against a
   host with Docker and a small Compose project.
 

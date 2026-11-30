@@ -1,6 +1,6 @@
 # Roadmap
 
-0.1 is built; the rest, containers included, is design. [The architecture](architecture.md) and
+0.1 and 0.2 are built; the rest, containers included, is design. [The architecture](architecture.md) and
 [the decisions](decisions/README.md) say what each version builds on. Every version ships with
 tests of its parsers and its state.
 
@@ -16,13 +16,43 @@ Checked by hand over SSH against a real systemd 255: the list, details, a stop a
 on the next refresh, the journal following and its remote `journalctl` ended when the pane
 closes, and a host that drops and comes back.
 
-## 0.2: actions
+## 0.2: actions (done)
 
 - Start, stop, restart, reload, enable and disable, each confirmed, protected units by name
   ([0004](decisions/0004-every-change-asks-first.md)).
 - `sudo -n`, and the rule to add when it fails
   ([0006](decisions/0006-privilege-without-stored-passwords.md)).
-- The local history of actions.
+- The local history of actions ([0010](decisions/0010-the-history-of-actions.md)).
+
+Checked by hand in a test container running Ubuntu 24.04 with systemd 255, over SSH to
+localhost with an account in no group but its own, and as root on `local`, with test units made
+for it:
+
+- All six actions on a running service: the row updated with the state read after, a history
+  line for each, and the jobs in its journal, read through `sudo -n journalctl`.
+- A dialog cancelled with `n`. A protected unit (`ssh.service`): `y` typed as text, `Enter` with
+  part of the name doing nothing, `Esc` cancelling, the unit still running.
+- Without the sudo rule: the action failed and the dialog showed the rule with the account and
+  the paths found on the host; the journal ended with the group to join and the same rule.
+- A rule narrowed to `/usr/bin/systemctl restart -- <unit>`: that restart ran, a stop failed
+  with the rule dialog.
+- A unit that fails to start, and a reload it does not support: the reason systemctl gave, with
+  the history line `failed: <reason>`.
+- A `read_only` host: the header says so, action keys only give a note, nothing is written.
+- Root on `local`: actions without sudo, and nothing new in `journalctl _COMM=sudo`.
+- A unit that takes 12 s to start: the seconds while it runs, other action keys ignored, `q`
+  asking twice; quitting with two `q` left the job running on the host and wrote no line.
+- A unit that takes 130 s: after 120 s, `no answer in 120 s` and `unknown` in the history; the job
+  ended on the host and the next refresh showed it.
+
+To check:
+
+- Actions from Windows or macOS, and the history file written there. On Windows only the tests
+  ran, and `--print-history-path` printed the path the setup gives.
+- Other distributions: the probe, the groups and sudo's messages on Debian, Fedora or Arch.
+- A host whose sudo answers in another language, for example with `LANG` sent over SSH: the
+  refusal is recognized by sudo's English messages, so the action would fail with sudo's reason
+  and without the rule dialog.
 
 ## 0.3: several hosts
 
