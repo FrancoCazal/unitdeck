@@ -73,6 +73,9 @@ password prompt first. [Setup](docs/setup.md) has the details.
 
 ## Decisions worth knowing
 
+0.1 accepted 0001, 0002, 0005 and 0007; the others stay proposed until the code that follows them
+ships ([decisions](docs/decisions/README.md)).
+
 - **The system's OpenSSH, not an SSH library:** your config, keys, agent and jump hosts work as
   they do in a terminal ([0001](docs/decisions/0001-the-systems-openssh.md)).
 - **`systemctl` and `journalctl`, not D-Bus:** the same commands locally and over SSH, with their
